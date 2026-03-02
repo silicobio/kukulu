@@ -1,6 +1,6 @@
 # kūkulu - Structure aware AI construction of CDR antibody loop sequences
 
-<h3 align="right">Silico Biosciens</h3>
+<h3 align="right">Silico Biosciences</h3>
 
 
-<!-- <footer>"kūkulu" means to contruct something in native Hawaiian.</footer> -->
+<!-- <footer>"kūkulu" means "construction" in native Hawaiian.</footer> -->
