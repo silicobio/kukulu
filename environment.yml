@@ -1,0 +1,14 @@
+name: kukulu
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  - python=3.11
+  - pandas
+  - biopython
+  - hmmer=3.3.2
+  - pdbfixer
+  - pip
+  - pip:
+    - datasets
