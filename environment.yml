@@ -11,4 +11,9 @@ dependencies:
   - pdbfixer
   - pip
   - pip:
+    - anarci
     - datasets
+    - biopandas
+    - abnumber
+    - requests
+    - ipywidgets

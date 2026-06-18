@@ -1,0 +1,24 @@
+REMARK   1 CREATED WITH OPENMM 8.5.2, 2026-06-15                                
+CRYST1    1.000    1.000    1.000  90.00  90.00  90.00 P 1           1          
+TER     861      GLY A  57                                                      
+TER    4261      ASP B 231                                                      
+TER    6387      HIS C 141                                                      
+TER    9656      CYS D 215                                                      
+TER   15216      LEU E 347                                                      
+CONECT   81  836                                                                
+CONECT  211  573                                                                
+CONECT  573  211                                                                
+CONECT  836   81                                                                
+CONECT 1212 2312                                                                
+CONECT 2312 1212                                                                
+CONECT 3107 3928                                                                
+CONECT 3928 3107                                                                
+CONECT 4648 5792                                                                
+CONECT 5792 4648                                                                
+CONECT 6715 7694                                                                
+CONECT 7694 6715                                                                
+CONECT 8422 9359                                                                
+CONECT 9359 8422                                                                
+CONECT1086911836                                                                
+CONECT1183610869                                                                
+END                                                                             
