@@ -1,0 +1,3 @@
+from .constants import AA_TO_INDEX, AMINO_ACIDS, CHAIN_TYPE_TO_INDEX
+
+__all__ = ["AMINO_ACIDS", "AA_TO_INDEX", "CHAIN_TYPE_TO_INDEX"]
