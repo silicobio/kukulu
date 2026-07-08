@@ -16,4 +16,5 @@ dependencies:
     - biopandas
     - abnumber
     - requests
+    - pdb-tools
     - ipywidgets
