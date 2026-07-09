@@ -17,4 +17,5 @@ dependencies:
     - abnumber
     - requests
     # - pdb-tools
+    - joblib
     - ipywidgets
