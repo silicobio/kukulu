@@ -48,11 +48,19 @@ def find_unneeded_chains(pdb_path, h_chain_id, l_chain_id, antigen_ids):
 
 
 
-def fix_structure(pdb_path, orig_chain_ids, non_antigen_chain_ids):
+def fix_structure(pdb_path, chain_to_fix):
+    """
+    PDBFixer function to clean up a single chain in a PDB file
+    """
     fixer = PDBFixer(filename=pdb_path)
 
-    if non_antigen_chain_ids:
-        fixer.removeChains(chainIds=non_antigen_chain_ids)
+    orig_chain_ids = [chain.id for chain in fixer.topology.chains()]
+    chains_to_remove = [chain for chain in orig_chain_ids if chain != chain_to_fix]
+
+    # if non_antigen_chain_ids:
+    #     fixer.removeChains(chainIds=non_antigen_chain_ids)
+    if chains_to_remove:
+        fixer.removeChains(chainIds=chains_to_remove)
 
     fixer.findMissingResidues()
 
@@ -76,15 +84,47 @@ def fix_structure(pdb_path, orig_chain_ids, non_antigen_chain_ids):
     fixer.addMissingAtoms()
     # fixer.addMissingHydrogens(7.0)
 
-    ## Fix chains ID back to originals
-    for idx in range(0, len(fixer.topology._chains)):
-        fixer.topology._chains[idx].id = orig_chain_ids[idx]
+    ## Fix chain ID back to original
+    fixer.topology._chains[0].id = chain_to_fix
 
     buffer = StringIO()
     PDBFile.writeFile(fixer.topology, fixer.positions, buffer, keepIds=True)
     buffer.seek(0)
     return buffer
     
+
+def combine_pdbs(pdb_buffers):
+    """
+    Combine multiple PDB buffers into a single PDB buffer.
+    """
+    combined_buffer = StringIO()
+    for pdb_buffer in pdb_buffers:
+        combined_buffer.write(pdb_buffer.getvalue())
+    ## Remove REMARK, CRYST, and END lines from the combined PDB buffer
+    combined_lines = combined_buffer.getvalue().splitlines()
+    filtered_lines = [line for line in combined_lines if not (line.startswith("REMARK") or line.startswith("CRYST1") or line.startswith("END"))]
+    combined_buffer = StringIO("\n".join(filtered_lines))
+    return combined_buffer
+
+
+def remove_secondary_positions(pdb_buffer):
+    """
+    Remove secondary positions (altlocs) from a PDB buffer.
+    Keeps only the first position (altloc 'A' or blank).
+    """
+    out = StringIO()
+
+    for line in pdb_buffer:
+        if line.startswith(("ATOM", "HETATM")):
+            altloc = line[16]
+            if altloc not in (" ", "A"):
+                continue
+            line = line[:16] + " " + line[17:]
+
+        out.write(line)
+
+    out.seek(0)
+    return out
 
 
 def trim_to_fv(buffer, h_chain_id, l_chain_id, fv_h_start, fv_h_end, fv_l_start, fv_l_end):
