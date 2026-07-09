@@ -11,7 +11,7 @@ AA_3TO1 = {
     'MSE':'M'  # selenomethionine, common in crystal structures
 }
 
-def get_chain_sequence_with_resnums(ppdb, chain_id):
+def get_chain_sequence_with_resnums(ppdb, chain_id, fill_gaps=False):
     """One (resnum, aa) pair per residue, in PDB order, using CA atoms only.
     Returns resnum as (residue_number, insertion_code) to handle insertion codes safely."""
     atom_df = ppdb.df['ATOM']
@@ -22,6 +22,21 @@ def get_chain_sequence_with_resnums(ppdb, chain_id):
         ((row['residue_number'], row['insertion']), AA_3TO1.get(row['residue_name'], 'X'))
         for _, row in chain_df.iterrows()
     ]
+
+    if fill_gaps:
+        filled_residues = []
+        for i in range(len(residues) - 1):
+            filled_residues.append(residues[i])
+            current_resnum, current_icode = residues[i][0]
+            next_resnum, next_icode = residues[i + 1][0]
+
+            ## Fill gaps in residue numbers
+            for missing_resnum in range(current_resnum + 1, next_resnum):
+                filled_residues.append(((missing_resnum, ''), 'X'))
+
+        filled_residues.append(residues[-1])  # Add the last residue
+        residues = filled_residues
+
     return residues
 
 
@@ -62,3 +77,5 @@ def format_resnum(resnum_tuple):
     """(96, '') -> '96'   |   (111, 'A') -> '111A'"""
     num, icode = resnum_tuple
     return f"{num}{icode}".strip()
+
+
