@@ -4,3 +4,16 @@
 
 <h3 align="right">Silico Biosciences</h3>
 
+
+## Usage
+
+```sh
+kukulu generate \
+    --file complex.pdb \
+    --h_chain H \
+    --l_chain L \
+    --antigen_chains A|B \
+    --mode cdrs_only \
+    --n_seqs 5 \
+    --temp 0.7
+```
