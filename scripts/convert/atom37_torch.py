@@ -148,8 +148,12 @@ RESIDUE_ATOMS = {
     },
 }
 
-# Backbone atoms (present in all standard amino acids)
-BACKBONE_ATOMS = {"N", "CA", "C", "O"}
+BACKBONE_ATOMS = ("N", "CA", "C", "O")
+AMINO_ACIDS = [
+    "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+    "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
+]
+AA_TO_INDEX = {aa: i for i, aa in enumerate(AMINO_ACIDS)}
 
 # =============================================================================
 # Helper functions
