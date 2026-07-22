@@ -1,4 +1,4 @@
-# kūkulu - Reconstruction of Antibody CDR Loops using Structure-aware Joint Embedding Predictive Architecture (JEPA) and Diffusion
+# kūkulu - Diffusion-Based Reconstruction of Antibody CDR Loops using a Structure-Aware Joint Embedding Predictive Architecture
 
 <!-- <footer>"kūkulu" means "construction" in native Hawaiian.</footer> -->
 
