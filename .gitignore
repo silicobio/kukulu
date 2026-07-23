@@ -211,3 +211,6 @@ data/*
 
 # Mac crap
 .DS_Store
+
+# Quarto
+paper/.quarto/
