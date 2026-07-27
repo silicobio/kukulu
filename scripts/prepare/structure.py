@@ -7,23 +7,6 @@ from openmm.app import PDBFile
 from biopandas.pdb import PandasPdb
 
 
-## Function to Download PDB File from Protein Data Bank
-def download_pdb(pdb_id, out_dir = "../data/pdbs/original"):
-    out_path = f"{out_dir}/{pdb_id}.pdb"
-    if Path(out_path).exists():
-        return out_path
-
-    Path(out_dir).mkdir(parents=True, exist_ok=True)
-    url = f"https://files.rcsb.org/download/{pdb_id}.pdb"
-    response = requests.get(url)
-    response.raise_for_status()
-
-    with open(out_path, "w") as f:
-        f.write(response.text)
-
-    return out_path
-
-
 
 def find_unneeded_chains(pdb_path, h_chain_id, l_chain_id, antigen_ids):
     """
