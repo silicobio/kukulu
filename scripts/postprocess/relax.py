@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import logging
 from io import StringIO
 import re
 
 
-def _prepare_with_pdbfixer(pdb_string: str, ph: float, forcefield):
+def _prepare_with_pdbfixer(pdb_string: str, ph: float, forcefield=None):
 	"""Attempt to repair a structure so AMBER templates can be applied."""
 	from pdbfixer import PDBFixer
 
@@ -16,7 +17,10 @@ def _prepare_with_pdbfixer(pdb_string: str, ph: float, forcefield):
 	fixer.removeHeterogens(keepWater=False)
 	fixer.findMissingAtoms()
 	fixer.addMissingAtoms()
-	fixer.addMissingHydrogens(ph, forcefield=forcefield)
+	if forcefield is None:
+		fixer.addMissingHydrogens(ph)
+	else:
+		fixer.addMissingHydrogens(ph, forcefield=forcefield)
 	return fixer.topology, fixer.positions
 
 
@@ -27,6 +31,15 @@ def _has_sg_sg_bond(topology, residue):
 		if atom2.residue == residue and atom2.name == "SG" and atom1.name == "SG":
 			return True
 	return False
+
+
+def _is_cys_cyx_external_bond_error(message: str) -> bool:
+	return (
+		"No template found for residue" in message
+		and "(CYS)" in message
+		and "match CYX" in message
+		and "externally bonded atoms" in message
+	)
 
 
 def _create_system_resolving_cys(forcefield, topology, no_cutoff, h_bonds):
@@ -45,23 +58,41 @@ def _create_system_resolving_cys(forcefield, topology, no_cutoff, h_bonds):
 			)
 		except Exception as exc:
 			msg = str(exc)
-			match = re.search(
+			multiple_match = re.search(
 				r"Multiple non-identical matching templates found for residue (\d+) \(CYS\): ([A-Z0-9, ]+)\.",
 				msg,
 			)
-			if not match:
+			template_mismatch_match = re.search(
+				r"No template found for residue (\d+) \(CYS\)\.\s+The atoms and bonds in the residue match ([A-Z0-9]+), but the set of externally bonded atoms has \d+ [A-Za-z]+ atom too many\.",
+				msg,
+			)
+
+			if multiple_match:
+				res_index = int(multiple_match.group(1))
+				options = [opt.strip() for opt in multiple_match.group(2).split(",")]
+				residue = residues[res_index]
+
+				if _has_sg_sg_bond(topology, residue) and "CYX" in options:
+					chosen = "CYX"
+				elif "CYS" in options:
+					chosen = "CYS"
+				else:
+					chosen = options[0]
+			elif template_mismatch_match:
+				res_index = int(template_mismatch_match.group(1))
+				residue = residues[res_index]
+				matched_template = template_mismatch_match.group(2)
+
+				# Prefer the standard CYS template unless OpenMM forces a different one.
+				if matched_template == "CYX":
+					chosen = "CYS"
+				else:
+					chosen = matched_template
+			else:
 				raise
 
-			res_index = int(match.group(1))
-			options = [opt.strip() for opt in match.group(2).split(",")]
-			residue = residues[res_index]
-
-			if _has_sg_sg_bond(topology, residue) and "CYX" in options:
-				chosen = "CYX"
-			elif "CYS" in options:
-				chosen = "CYS"
-			else:
-				chosen = options[0]
+			if residue_templates.get(residue) == chosen:
+				raise
 
 			residue_templates[residue] = chosen
 
@@ -115,12 +146,19 @@ def relax_sidechains_amber(
 	if add_hydrogens:
 		try:
 			modeller.addHydrogens(forcefield, pH=ph)
-		except Exception:
-			# Fallback for incomplete experimental structures.
-			repaired_topology, repaired_positions = _prepare_with_pdbfixer(
-				pdb_string, ph, forcefield
-			)
-			modeller = Modeller(repaired_topology, repaired_positions)
+		except Exception as add_h_exc:
+			try:
+				modeller.addHydrogens(pH=ph)
+			except Exception:
+				# Forcefield-free hydrogenation still gives OpenMM a chance to add
+				# the obvious residues without template matching on CYS/CYX.
+				try:
+					repaired_topology, repaired_positions = _prepare_with_pdbfixer(
+						pdb_string, ph, None
+					)
+					modeller = Modeller(repaired_topology, repaired_positions)
+				except Exception:
+					raise add_h_exc
 
 	system = _create_system_resolving_cys(forcefield, modeller.topology, NoCutoff, HBonds)
 
