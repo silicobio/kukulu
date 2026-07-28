@@ -1,7 +1,7 @@
 [project]
 name = "kukulu"
 version = "0.1.0"
-description = "Structure aware AI construction of CDR antibody loop sequences"
+description = "Diffusion-Based Reconstruction of Antibody CDR Loops using a Structure-Aware Joint Embedding Predictive Architecture"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
