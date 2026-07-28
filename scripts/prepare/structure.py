@@ -31,11 +31,11 @@ def find_unneeded_chains(pdb_path, h_chain_id, l_chain_id, antigen_ids):
 
 
 
-def fix_structure(pdb_path, chain_to_fix):
+def fix_chain(pdb_path, chain_to_fix):
     """
     PDBFixer function to clean up a single chain in a PDB file
     """
-    fixer = PDBFixer(filename=pdb_path)
+    fixer = PDBFixer(filename=str(pdb_path))
 
     orig_chain_ids = [chain.id for chain in fixer.topology.chains()]
     chains_to_remove = [chain for chain in orig_chain_ids if chain != chain_to_fix]
@@ -74,7 +74,15 @@ def fix_structure(pdb_path, chain_to_fix):
     PDBFile.writeFile(fixer.topology, fixer.positions, buffer, keepIds=True)
     buffer.seek(0)
     return buffer
-    
+
+def fix_structure(pdb_path, chains_to_fix):
+    ## Loop through each chain to fix and combine into a single PDB buffer
+    ## Keeps only the chains of interest (h, l, antigen) and removes water/ions/etc.
+    fixed_buffers = []
+    for chain_to_fix in chains_to_fix:
+        fixed_chain_buffer = fix_chain(pdb_path, chain_to_fix)
+        fixed_buffers.append(fixed_chain_buffer)
+    return combine_pdbs(fixed_buffers)
 
 def combine_pdbs(pdb_buffers):
     """
