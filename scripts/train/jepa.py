@@ -11,15 +11,26 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from convert.atom37_torch import (
-    AA_TO_INDEX,
-    AMINO_ACIDS,
-    ATOM_INDEX_MAP,
-    BACKBONE_ATOMS,
-    RESIDUE_ATOMS,
-    coords_tensor_to_pdb,
-    load_pdb_as_tensor,
-)
+try:
+    from scripts.convert.atom37_torch import (
+        AA_TO_INDEX,
+        AMINO_ACIDS,
+        ATOM_INDEX_MAP,
+        BACKBONE_ATOMS,
+        RESIDUE_ATOMS,
+        coords_tensor_to_pdb,
+        load_pdb_as_tensor,
+    )
+except ImportError:  # pragma: no cover - execution-context fallback
+    from convert.atom37_torch import (
+        AA_TO_INDEX,
+        AMINO_ACIDS,
+        ATOM_INDEX_MAP,
+        BACKBONE_ATOMS,
+        RESIDUE_ATOMS,
+        coords_tensor_to_pdb,
+        load_pdb_as_tensor,
+    )
 
 
 TensorDict = Dict[str, torch.Tensor]
@@ -1485,6 +1496,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         recon_loss_weight: float = 1.0,
         boundary_loss_weight: float = 2.0,
         backbone_loss_weight: float = 1.0,
+        use_amp: bool = True,
     ):
         self.ema_decay = ema_decay
         self.diffusion_loss_weight = diffusion_loss_weight
@@ -1492,6 +1504,8 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         self.boundary_loss_weight = boundary_loss_weight
         self.backbone_loss_weight = backbone_loss_weight
         self.all_atom_geometry_loss_weight = 0.0
+        self.amp_enabled = bool(use_amp and torch.cuda.is_available())
+        self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.amp_enabled)
 
         self.backbone_atom_names = BACKBONE_ATOMS
         self.backbone_atom_indices = tuple(ATOM_INDEX_MAP[name] for name in BACKBONE_ATOMS)
@@ -1605,23 +1619,24 @@ class BackboneLoopEngine(StructuralJEPAEngine):
     @torch.no_grad()
     def evaluate_batch(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
         self._set_eval()
-        pred_latents, target_latents = self._forward_latents(batch)
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=self.amp_enabled):
+            pred_latents, target_latents = self._forward_latents(batch)
 
-        jepa_loss = masked_vicreg_loss(
-            pred=pred_latents,
-            target=target_latents,
-            cdr_mask=batch["cdr_mask"],
-            residue_mask=batch["residue_mask"],
-        )
-        d = self._diffusion_training_pass(batch, pred_latents)
+            jepa_loss = masked_vicreg_loss(
+                pred=pred_latents,
+                target=target_latents,
+                cdr_mask=batch["cdr_mask"],
+                residue_mask=batch["residue_mask"],
+            )
+            d = self._diffusion_training_pass(batch, pred_latents)
 
-        total_loss = (
-            jepa_loss
-            + self.diffusion_loss_weight * d["diffusion_loss"]
-            + self.recon_loss_weight * d["recon_total"]
-            + self.boundary_loss_weight * d["boundary_loss"]
-            + self.backbone_loss_weight * d["backbone_loss"]
-        )
+            total_loss = (
+                jepa_loss
+                + self.diffusion_loss_weight * d["diffusion_loss"]
+                + self.recon_loss_weight * d["recon_total"]
+                + self.boundary_loss_weight * d["boundary_loss"]
+                + self.backbone_loss_weight * d["backbone_loss"]
+            )
         return {
             "loss": float(total_loss.item()),
             "jepa_loss": float(jepa_loss.item()),
@@ -1638,44 +1653,36 @@ class BackboneLoopEngine(StructuralJEPAEngine):
 
     def step(self, optimizer: torch.optim.Optimizer, batch: Dict[str, Any]) -> Dict[str, Any]:
         self._set_train()
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
 
-        pred_latents, target_latents = self._forward_latents(batch)
-        jepa_loss = masked_vicreg_loss(
-            pred=pred_latents,
-            target=target_latents,
-            cdr_mask=batch["cdr_mask"],
-            residue_mask=batch["residue_mask"],
-        )
-        d = self._diffusion_training_pass(batch, pred_latents)
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=self.amp_enabled):
+            pred_latents, target_latents = self._forward_latents(batch)
+            jepa_loss = masked_vicreg_loss(
+                pred=pred_latents,
+                target=target_latents,
+                cdr_mask=batch["cdr_mask"],
+                residue_mask=batch["residue_mask"],
+            )
+            d = self._diffusion_training_pass(batch, pred_latents)
 
-        loss = (
-            jepa_loss
-            + self.diffusion_loss_weight * d["diffusion_loss"]
-            + self.recon_loss_weight * d["recon_total"]
-            + self.boundary_loss_weight * d["boundary_loss"]
-            + self.backbone_loss_weight * d["backbone_loss"]
-        )
-        loss.backward()
-        optimizer.step()
+            loss = (
+                jepa_loss
+                + self.diffusion_loss_weight * d["diffusion_loss"]
+                + self.recon_loss_weight * d["recon_total"]
+                + self.boundary_loss_weight * d["boundary_loss"]
+                + self.backbone_loss_weight * d["backbone_loss"]
+            )
+
+        if self.amp_enabled:
+            self.grad_scaler.scale(loss).backward()
+            self.grad_scaler.step(optimizer)
+            self.grad_scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
 
         with torch.no_grad():
-            pre_update_weight = next(self.target_encoder.parameters()).clone()
             self.update_target_ema()
-            post_update_weight = next(self.target_encoder.parameters())
-            ema_functional = not torch.equal(pre_update_weight, post_update_weight)
-
-            token_mask = batch["cdr_mask"] & batch["residue_mask"]
-            isolated_targets = target_latents[token_mask]
-            if isolated_targets.shape[0] > 1:
-                centered = isolated_targets - isolated_targets.mean(dim=0)
-                s = torch.linalg.svdvals(centered)
-                s_norm = s / (s.sum() + 1e-8)
-                eff_rank = torch.exp(-torch.sum(s_norm * torch.log(s_norm + 1e-8))).item()
-            elif isolated_targets.shape[0] == 1:
-                eff_rank = 1.0
-            else:
-                eff_rank = 0.0
 
         return {
             "loss": float(loss.item()),
@@ -1689,8 +1696,6 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             "atom_bce_loss": float(d["atom_loss"].item()),
             "coord_loss": float(d["coord_loss"].item()),
             "residue_ce_loss": float(d["residue_loss"].item()),
-            "ema_step_valid": ema_functional,
-            "cdr_latent_effective_rank": eff_rank,
         }
 
     @torch.no_grad()
