@@ -19,3 +19,4 @@ dependencies:
     # - pdb-tools
     - joblib
     - ipywidgets
+    - haddock3
