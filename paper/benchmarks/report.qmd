@@ -1,0 +1,151 @@
+---
+title: "kūkulu Antibody Benchmark Dashboard"
+subtitle: "Structure-Aware JEPA + Diffusion CDR Design"
+format:
+  dashboard:
+    theme: kukulu.scss
+    icon: body-text
+    orientation: rows
+    nav-buttons:
+      - icon: github
+        href: https://github.com/silicobio/kukulu
+---
+
+```{python}
+#| label: load_libs
+import pandas as pd
+import plotly.express as px
+from itables import show
+```
+
+```{python}
+#| label: load_data
+df = pd.read_excel("antibody_benchmark_complete.xlsx", sheet_name="Generated PDBs")
+
+BRAND_COLORS = ["#005035", "#A49665", "#899064", "#101820", "#802F2D", "#007377", "#593196", "#009cdc"]
+targets = sorted(df["pdb_id"].unique())
+color_map = {t: BRAND_COLORS[i % len(BRAND_COLORS)] for i, t in enumerate(targets)}
+
+best_row = df.loc[df["score"].idxmin()]
+```
+
+# Performance
+
+## Row {height=20%}
+
+```{python}
+#| label: targets_tile
+#| component: valuebox
+#| title: Targets Benchmarked
+dict(
+    color = "light",
+    value = int(df["pdb_id"].nunique())
+)
+```
+
+```{python}
+#| label: structures_tile
+#| component: valuebox
+#| title: Structures Generated
+dict(
+    color = "light",
+    value = int(len(df))
+)
+```
+
+```{python}
+#| label: mean_score_tile
+#| component: valuebox
+#| title: Mean HADDOCK Score
+dict(
+    color = "light",
+    value = f'{df["score"].mean():.2f}\n±{df["score"].std():.2f}'
+)
+```
+
+```{python}
+#| label: best_score_tile
+#| component: valuebox
+#| title: Best HADDOCK Score
+dict(
+    color = "light",
+    value = f'{best_row["score"]:.2f}\n{best_row["pdb_id"]} #{int(best_row["generated_id"])}'
+)
+```
+
+## Row {height=80%}
+
+```{python}
+#| label: create-graphs
+#| output: false
+
+def make_box(metric, label):
+    fig = px.box(
+        df, x="pdb_id", y=metric, color="pdb_id", points="all",
+        color_discrete_map=color_map, labels={metric: label, "pdb_id": "Target"},
+    )
+    fig.update_layout(
+        showlegend=False,
+        paper_bgcolor="white",
+        plot_bgcolor="#e0e0e0",
+        font_color="#222",
+        xaxis=dict(color="#444"),
+        yaxis=dict(color="#444"),
+    )
+    return fig
+
+score_fig = make_box("score", "HADDOCK Score")
+total_fig = make_box("total", "Total Energy (vdw+elec+desolv)")
+vdw_fig = make_box("vdw", "Van der Waals Energy")
+elec_fig = make_box("elec", "Electrostatic Energy")
+desolv_fig = make_box("desolv", "Desolvation Energy")
+bsa_fig = make_box("bsa", "Buried Surface Area")
+```
+
+```{python}
+#| label: show-graphs
+#| title: Score Distribution by Target
+#| layout-nrow: 2
+#| layout-ncol: 3
+score_fig.show()
+total_fig.show()
+vdw_fig.show()
+elec_fig.show()
+desolv_fig.show()
+bsa_fig.show()
+```
+
+# Data
+
+## Row {height=100%}
+
+```{python}
+#| label: model_data
+#| title: Generated Structures
+show(df, showIndex=False)
+```
+
+# About
+
+## Row
+
+### About kūkulu {orientation="rows" width=100%}
+
+::: {.card title="kūkulu: Structure-Aware JEPA for Antibody CDR Loop Design"}
+
+kūkulu redesigns antibody CDR loops directly in structure space using a joint embedding
+predictive architecture (JEPA) paired with a diffusion head:
+
+- **Context encoding**: a structure-aware JEPA context/target/predictor encoder trained on
+  antibody-antigen Fv complexes
+- **CDR generation**: a diffusion head denoises masked CDR loop coordinates and residue
+  identities conditioned on the predicted latent
+- **Relaxation**: generated sidechains are relaxed with an AMBER force field (OpenMM)
+- **Scoring**: each generated complex is evaluated with HADDOCK3's `haddock3-score`, yielding the
+  `vdw`, `elec`, `desolv`, `bsa`, and weighted `score` terms shown in this dashboard
+
+This report is generated from `paper/benchmarks/antibody_benchmark_complete.xlsx`, produced by
+`scripts/evaluate/generate_benchmark_structures.py` — see the repository README for how to
+(re)run the benchmark and re-render this dashboard.
+
+:::

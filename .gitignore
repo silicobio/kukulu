@@ -215,3 +215,6 @@ data/*
 # Quarto
 paper/.quarto/
 paper/paper.pdf
+paper/benchmarks/report.html
+paper/benchmarks/report_files/
+paper/benchmarks/*.quarto_ipynb
