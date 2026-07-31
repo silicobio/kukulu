@@ -14,14 +14,23 @@ else:
     REPO_ROOT = Path(__file__).resolve().parents[2]
 
 import openpyxl
+import torch
 
 from scripts.infer.generate import generate
+from scripts.evaluate.structure_metrics import cdr_structure_metrics
+from scripts.train.split import (
+    assert_checkpoint_is_leakage_safe,
+    canonical_pdb_id,
+    load_benchmark_references,
+)
 
 GENERATED_SHEET = "Generated PDBs"
 REFERENCE_SHEET = "Reference PDBs"
 GENERATED_HEADER = [
     "pdb_id", "generated_id", "h_chain_seq", "l_chain_seq",
     "score", "vdw", "elec", "desolv", "bsa", "total",
+    "framework_ca_rmsd", "cdr_ca_rmsd", "cdr_backbone_rmsd",
+    "cdr_all_atom_rmsd", "cdr_peptide_bond_rmse", "cdr_clash_count",
 ]
 
 
@@ -65,6 +74,7 @@ def run(
     n_per_pdb: int,
     device: str,
     relax_max_iterations: int,
+    allow_unverified_checkpoint: bool = False,
 ) -> None:
     wb = openpyxl.load_workbook(template_xlsx)
     chains_by_id = _load_reference_chains(wb)
@@ -78,6 +88,26 @@ def run(
     pdb_files = sorted(pdb_dir.glob("*.pdb"))
     if not pdb_files:
         raise FileNotFoundError(f"No .pdb files found in {pdb_dir}")
+
+    references = {
+        reference.pdb_id: reference
+        for reference in load_benchmark_references(template_xlsx)
+    }
+    benchmark_samples = []
+    for pdb_path in pdb_files:
+        pdb_id = canonical_pdb_id(pdb_path.stem)
+        if pdb_id not in references:
+            raise KeyError(f"No benchmark reference sequence found for {pdb_path.name}")
+        benchmark_samples.append(references[pdb_id])
+
+    checkpoint = torch.load(str(checkpoint_path), map_location="cpu")
+    if allow_unverified_checkpoint:
+        try:
+            assert_checkpoint_is_leakage_safe(checkpoint, benchmark_samples)
+        except ValueError as exc:
+            logging.warning("Benchmark provenance check bypassed: %s", exc)
+    else:
+        assert_checkpoint_is_leakage_safe(checkpoint, benchmark_samples)
 
     next_row = 2
     for pdb_path in pdb_files:
@@ -104,6 +134,41 @@ def run(
                 logging.warning("[%s #%d] errors: %s", sample_id, generated_id, metadata["errors"])
 
             scores = metadata.get("haddock_scores") or {}
+            structure_scores = {}
+            generated_pdb = metadata.get("generated_pdb")
+            if generated_pdb:
+                try:
+                    cdr_bounds = {
+                        "h": [
+                            (
+                                metadata[f"cdrh{index}_start"],
+                                metadata[f"cdrh{index}_end"],
+                            )
+                            for index in (1, 2, 3)
+                        ],
+                        "l": [
+                            (
+                                metadata[f"cdrl{index}_start"],
+                                metadata[f"cdrl{index}_end"],
+                            )
+                            for index in (1, 2, 3)
+                        ],
+                    }
+                    structure_scores = cdr_structure_metrics(
+                        reference_pdb_path=pdb_path,
+                        generated_pdb=generated_pdb,
+                        h_chain=str(chains["h_chain"]),
+                        l_chain=str(chains["l_chain"]),
+                        cdr_bounds=cdr_bounds,
+                    )
+                except Exception as exc:
+                    logging.warning(
+                        "[%s #%d] structural metrics failed: %s",
+                        sample_id,
+                        generated_id,
+                        exc,
+                    )
+
             row = [
                 sample_id,
                 generated_id,
@@ -115,6 +180,12 @@ def run(
                 scores.get("desolv"),
                 scores.get("bsa"),
                 scores.get("total"),
+                structure_scores.get("framework_ca_rmsd"),
+                structure_scores.get("cdr_ca_rmsd"),
+                structure_scores.get("cdr_backbone_rmsd"),
+                structure_scores.get("cdr_all_atom_rmsd"),
+                structure_scores.get("cdr_peptide_bond_rmse"),
+                structure_scores.get("cdr_clash_count"),
             ]
             for col, value in enumerate(row, start=1):
                 ws.cell(row=next_row, column=col, value=value)
@@ -137,6 +208,11 @@ if __name__ == "__main__":
     parser.add_argument("--n", type=int, default=5, help="Number of structures to generate per pdb file.")
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--relax_max_iterations", type=int, default=200)
+    parser.add_argument(
+        "--allow_unverified_checkpoint",
+        action="store_true",
+        help="Allow legacy checkpoints without leakage-safe training provenance.",
+    )
     parser.add_argument("--log_level", type=str, default="INFO")
 
     args = parser.parse_args()
@@ -150,4 +226,5 @@ if __name__ == "__main__":
         n_per_pdb=args.n,
         device=args.device,
         relax_max_iterations=args.relax_max_iterations,
+        allow_unverified_checkpoint=args.allow_unverified_checkpoint,
     )
