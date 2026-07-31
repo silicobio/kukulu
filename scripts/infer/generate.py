@@ -40,14 +40,36 @@ from scripts.evaluate.haddock import haddock3_score
 
 def _load_engine(checkpoint_path: str | Path, device: torch.device):
     ckpt = torch.load(str(checkpoint_path), map_location=device)
-    model_config = ckpt.get("model_config") or {}
+    model_config = dict(ckpt.get("model_config") or {})
 
-    # Legacy checkpoints may not store model_config. Infer engine type from
-    # encoder input width: 37 atoms -> 111, backbone-only 4 atoms -> 12.
-    encoder_weight = ckpt.get("context_encoder", {}).get("spatial_proj.0.weight")
+    context_state = ckpt.get("context_encoder", {})
+    encoder_weight = context_state.get("spatial_proj.0.weight")
     inferred_input_width = int(encoder_weight.shape[1]) if encoder_weight is not None else None
+    embedding_weight = context_state.get("spatial_proj.2.weight")
+    if embedding_weight is not None:
+        model_config.setdefault("embed_dim", int(embedding_weight.shape[0]))
 
-    if inferred_input_width == 111:
+    full_atom_encoder = inferred_input_width in {111, 148}
+    legacy_encoder = inferred_input_width in {12, 111}
+    if legacy_encoder:
+        model_config.setdefault("spatial_representation", "legacy_cartesian")
+        if full_atom_encoder:
+            legacy_diffusion = {
+                "num_steps": 200,
+                "schedule": "linear",
+                "beta_start": 1e-4,
+                "beta_end": 5e-2,
+            }
+        else:
+            legacy_diffusion = {
+                "num_steps": 100,
+                "schedule": "linear",
+                "beta_start": 1e-4,
+                "beta_end": 2e-2,
+            }
+        model_config.setdefault("diffusion_config", legacy_diffusion)
+
+    if full_atom_encoder:
         engine = StructuralJEPAEngine(**model_config).to(device)
     else:
         engine = BackboneLoopEngine(**model_config).to(device)
@@ -56,6 +78,10 @@ def _load_engine(checkpoint_path: str | Path, device: torch.device):
     engine.predictor.load_state_dict(ckpt["predictor"])
     engine.diffusion_head.load_state_dict(ckpt["diffusion_head"])
     engine.target_encoder.load_state_dict(ckpt["target_encoder"])
+    template_mean = ckpt.get("global_sidechain_template_mean")
+    template_count = ckpt.get("global_sidechain_template_count")
+    if template_mean is not None and template_count is not None:
+        engine.load_global_sidechain_templates(template_mean, template_count)
     return engine
 
 

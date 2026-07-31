@@ -346,17 +346,110 @@ def pad_and_collate_complexes(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _interpolate_masked_positions(
+    positions: torch.Tensor,
+    cdr_mask: torch.Tensor,
+    chain_index: torch.Tensor,
+    residue_mask: torch.Tensor,
+    position_mask: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Interpolate masked positions between same-chain framework residues."""
+    _, seq_len, _ = positions.shape
+    indices = torch.arange(seq_len, device=positions.device).view(1, -1)
+    valid = (~cdr_mask) & residue_mask & position_mask & (chain_index >= 0)
+
+    left_idx = torch.where(valid, indices, -torch.ones_like(indices)).cummax(dim=1).values
+    right_seed = torch.where(valid, indices, torch.full_like(indices, seq_len))
+    right_idx = torch.flip(
+        torch.flip(right_seed, dims=(1,)).cummin(dim=1).values,
+        dims=(1,),
+    )
+
+    safe_left = left_idx.clamp(min=0)
+    safe_right = right_idx.clamp(max=max(seq_len - 1, 0))
+    left_chain = chain_index.gather(1, safe_left)
+    right_chain = chain_index.gather(1, safe_right)
+    has_left = (left_idx >= 0) & (left_chain == chain_index)
+    has_right = (right_idx < seq_len) & (right_chain == chain_index)
+
+    gather_left = safe_left.unsqueeze(-1).expand(-1, -1, 3)
+    gather_right = safe_right.unsqueeze(-1).expand(-1, -1, 3)
+    left_pos = positions.gather(1, gather_left)
+    right_pos = positions.gather(1, gather_right)
+
+    span = (right_idx - left_idx).clamp_min(1).to(positions.dtype)
+    fraction = ((indices - left_idx).to(positions.dtype) / span).unsqueeze(-1)
+    interpolated = left_pos + fraction * (right_pos - left_pos)
+    anchors = torch.where(
+        (has_left & has_right).unsqueeze(-1),
+        interpolated,
+        torch.where(has_left.unsqueeze(-1), left_pos, right_pos),
+    )
+    anchor_mask = residue_mask & (has_left | has_right)
+    output = torch.where(cdr_mask.unsqueeze(-1), anchors, positions)
+    output_mask = torch.where(cdr_mask, anchor_mask, valid)
+    return output, output_mask
+
+
+class SpatialMessageBlock(nn.Module):
+    """Invariant distance-weighted message passing between residue tokens."""
+
+    def __init__(self, embed_dim: int, distance_scales: Tuple[float, ...] = (4.0, 8.0, 16.0)):
+        super().__init__()
+        self.distance_scales = distance_scales
+        self.value_projections = nn.ModuleList(
+            nn.Linear(embed_dim, embed_dim, bias=False) for _ in distance_scales
+        )
+        self.message_projection = nn.Linear(embed_dim, embed_dim)
+        self.message_norm = nn.LayerNorm(embed_dim)
+        self.feed_forward = nn.Sequential(
+            nn.Linear(embed_dim, 2 * embed_dim),
+            nn.SiLU(),
+            nn.Linear(2 * embed_dim, embed_dim),
+        )
+        self.output_norm = nn.LayerNorm(embed_dim)
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        positions: torch.Tensor,
+        position_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        pair_mask = position_mask.unsqueeze(1) & position_mask.unsqueeze(2)
+        distances = torch.cdist(positions.float(), positions.float())
+        messages = torch.zeros_like(tokens)
+
+        for scale, projection in zip(self.distance_scales, self.value_projections):
+            weights = torch.exp(-0.5 * (distances / scale).square())
+            weights = weights * pair_mask.to(weights.dtype)
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            messages = messages + torch.bmm(weights.to(tokens.dtype), projection(tokens))
+
+        messages = messages / float(len(self.distance_scales))
+        updated = self.message_norm(tokens + self.message_projection(messages))
+        updated = self.output_norm(updated + self.feed_forward(updated))
+        return torch.where(position_mask.unsqueeze(-1), updated, tokens)
+
+
 class RigidResidueEncoder(nn.Module):
     """
-    Encodes per-residue atom37 coordinates into latent tokens.
+    Encode local residue frames and invariant inter-residue distances.
 
-    This lightweight MLP encoder is a practical baseline. It can be replaced by
-    SE(3)-aware modules (e.g., IPA/EGNN) without changing the engine contract.
+    ``legacy_cartesian`` retains checkpoint compatibility with the original
+    CA-centered flattened-coordinate encoder.
     """
 
-    def __init__(self, embed_dim: int = 256, atom_count: int = 37):
+    def __init__(
+        self,
+        embed_dim: int = 256,
+        atom_count: int = 37,
+        representation: str = "local_frame",
+    ):
         super().__init__()
-        self.input_dim = atom_count * 3
+        if representation not in {"local_frame", "legacy_cartesian"}:
+            raise ValueError(f"Unsupported spatial representation: {representation}")
+        self.representation = representation
+        self.input_dim = atom_count * (4 if representation == "local_frame" else 3)
         self.spatial_proj = nn.Sequential(
             nn.Linear(self.input_dim, 512),
             nn.SiLU(),
@@ -364,17 +457,91 @@ class RigidResidueEncoder(nn.Module):
         )
         self.layer_norm = nn.LayerNorm(embed_dim)
         self.masked_loop_token = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
+        self.spatial_message = (
+            SpatialMessageBlock(embed_dim)
+            if representation == "local_frame"
+            else None
+        )
 
-    def forward(self, coords: torch.Tensor, cdr_mask: torch.Tensor, is_context: bool = False) -> torch.Tensor:
+    def forward(
+        self,
+        coords: torch.Tensor,
+        cdr_mask: torch.Tensor,
+        is_context: bool = False,
+        *,
+        atom_mask: torch.Tensor | None = None,
+        chain_index: torch.Tensor | None = None,
+        residue_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         bsz, seq_len, atom_count, xyz = coords.shape
-        ca_idx = ATOM_INDEX_MAP["CA"]
-        atom_mask = coords.abs().sum(dim=-1, keepdim=True) > 1e-6
+        if atom_mask is None:
+            atom_mask = coords.abs().sum(dim=-1) > 1e-6
+        atom_mask = atom_mask > 0.5
+        if residue_mask is None:
+            residue_mask = torch.ones((bsz, seq_len), dtype=torch.bool, device=coords.device)
+
+        n_idx, ca_idx, c_idx = 0, 1, 2
         ca_coords = coords[:, :, ca_idx : ca_idx + 1, :]
-        local_coords = (coords - ca_coords) * atom_mask
-        flat_coords = local_coords.reshape(bsz, seq_len, atom_count * xyz)
-        h = self.layer_norm(self.spatial_proj(flat_coords))
+        centered = coords - ca_coords
+
+        if self.representation == "legacy_cartesian":
+            features = (centered * atom_mask.unsqueeze(-1)).reshape(
+                bsz, seq_len, atom_count * xyz
+            )
+        else:
+            x_axis = F.normalize(
+                coords[:, :, c_idx] - coords[:, :, ca_idx],
+                dim=-1,
+                eps=1e-8,
+            )
+            n_direction = coords[:, :, n_idx] - coords[:, :, ca_idx]
+            cross = torch.cross(x_axis, n_direction, dim=-1)
+            frame_valid = (
+                atom_mask[:, :, n_idx]
+                & atom_mask[:, :, ca_idx]
+                & atom_mask[:, :, c_idx]
+                & (torch.linalg.vector_norm(cross, dim=-1) > 1e-6)
+            )
+            z_axis = F.normalize(cross, dim=-1, eps=1e-8)
+            y_axis = F.normalize(torch.cross(z_axis, x_axis, dim=-1), dim=-1, eps=1e-8)
+
+            identity = torch.eye(3, device=coords.device, dtype=coords.dtype)
+            x_axis = torch.where(frame_valid.unsqueeze(-1), x_axis, identity[0])
+            y_axis = torch.where(frame_valid.unsqueeze(-1), y_axis, identity[1])
+            z_axis = torch.where(frame_valid.unsqueeze(-1), z_axis, identity[2])
+            local_coords = torch.stack(
+                (
+                    (centered * x_axis.unsqueeze(-2)).sum(dim=-1),
+                    (centered * y_axis.unsqueeze(-2)).sum(dim=-1),
+                    (centered * z_axis.unsqueeze(-2)).sum(dim=-1),
+                ),
+                dim=-1,
+            )
+            local_coords = (local_coords / 10.0) * atom_mask.unsqueeze(-1)
+            features = torch.cat(
+                (local_coords, atom_mask.unsqueeze(-1).to(coords.dtype)),
+                dim=-1,
+            ).reshape(bsz, seq_len, self.input_dim)
+
+        h = self.layer_norm(self.spatial_proj(features))
         if is_context:
             h = torch.where(cdr_mask.unsqueeze(-1), self.masked_loop_token, h)
+
+        if self.spatial_message is not None and chain_index is not None:
+            ca = ca_coords.squeeze(-2)
+            ca_present = atom_mask[:, :, ca_idx] & residue_mask
+            spatial_positions = ca
+            spatial_mask = ca_present
+            if is_context:
+                spatial_positions, spatial_mask = _interpolate_masked_positions(
+                    positions=ca,
+                    cdr_mask=cdr_mask,
+                    chain_index=chain_index,
+                    residue_mask=residue_mask,
+                    position_mask=ca_present,
+                )
+            h = self.spatial_message(h, spatial_positions, spatial_mask)
+
         return h
 
 
@@ -474,8 +641,11 @@ class CDRDiffusionHead(nn.Module):
 @dataclass
 class DiffusionConfig:
     num_steps: int = 200
+    schedule: str = "cosine"
     beta_start: float = 1e-4
     beta_end: float = 5e-2
+    cosine_s: float = 0.008
+    max_beta: float = 0.999
 
 
 class GaussianDiffusionSchedule:
@@ -483,25 +653,48 @@ class GaussianDiffusionSchedule:
 
     def __init__(self, config: DiffusionConfig):
         self.config = config
-        betas = torch.linspace(config.beta_start, config.beta_end, config.num_steps)
+        if config.num_steps < 2:
+            raise ValueError("Diffusion requires at least two steps")
+        if config.schedule == "linear":
+            betas = torch.linspace(config.beta_start, config.beta_end, config.num_steps)
+        elif config.schedule == "cosine":
+            steps = torch.linspace(0, config.num_steps, config.num_steps + 1)
+            alpha_bar = torch.cos(
+                ((steps / config.num_steps + config.cosine_s) / (1.0 + config.cosine_s))
+                * math.pi
+                / 2.0
+            ).square()
+            alpha_bar = alpha_bar / alpha_bar[0]
+            betas = 1.0 - (alpha_bar[1:] / alpha_bar[:-1])
+            betas = betas.clamp(min=1e-8, max=config.max_beta)
+        else:
+            raise ValueError(f"Unsupported diffusion schedule: {config.schedule}")
+
         alphas = 1.0 - betas
         alpha_bar = torch.cumprod(alphas, dim=0)
+        alpha_bar_prev = F.pad(alpha_bar[:-1], (1, 0), value=1.0)
 
         self.betas = betas
         self.alphas = alphas
         self.alpha_bar = alpha_bar
+        self.alpha_bar_prev = alpha_bar_prev
         self.sqrt_alpha_bar = torch.sqrt(alpha_bar)
         self.sqrt_one_minus_alpha_bar = torch.sqrt(1.0 - alpha_bar)
         self.sqrt_recip_alpha = torch.sqrt(1.0 / alphas)
+        self.posterior_variance = (
+            betas * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar)
+        ).clamp_min(1e-20)
 
     def to(self, device: torch.device | str) -> "GaussianDiffusionSchedule":
         for name in (
             "betas",
             "alphas",
             "alpha_bar",
+            "alpha_bar_prev",
             "sqrt_alpha_bar",
             "sqrt_one_minus_alpha_bar",
             "sqrt_recip_alpha",
+            "posterior_variance",
         ):
             setattr(self, name, getattr(self, name).to(device))
         return self
@@ -510,6 +703,36 @@ class GaussianDiffusionSchedule:
         c1 = self.sqrt_alpha_bar[timesteps].view(-1, 1, 1, 1)
         c2 = self.sqrt_one_minus_alpha_bar[timesteps].view(-1, 1, 1, 1)
         return c1 * x0 + c2 * noise
+
+    def predict_x0(
+        self,
+        x_t: torch.Tensor,
+        eps_pred: torch.Tensor,
+        timesteps: torch.Tensor,
+    ) -> torch.Tensor:
+        c1 = self.sqrt_alpha_bar[timesteps].view(-1, 1, 1, 1)
+        c2 = self.sqrt_one_minus_alpha_bar[timesteps].view(-1, 1, 1, 1)
+        return (x_t - c2 * eps_pred) / c1.clamp_min(1e-8)
+
+    def p_sample(
+        self,
+        x_t: torch.Tensor,
+        eps_pred: torch.Tensor,
+        timesteps: torch.Tensor,
+        noise: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        beta_t = self.betas[timesteps].view(-1, 1, 1, 1)
+        alpha_t = self.alphas[timesteps].view(-1, 1, 1, 1)
+        alpha_bar_t = self.alpha_bar[timesteps].view(-1, 1, 1, 1)
+        mean = self.sqrt_recip_alpha[timesteps].view(-1, 1, 1, 1) * (
+            x_t - (beta_t / torch.sqrt(1.0 - alpha_bar_t).clamp_min(1e-8)) * eps_pred
+        )
+
+        if noise is None:
+            noise = torch.randn_like(x_t)
+        variance = self.posterior_variance[timesteps].view(-1, 1, 1, 1)
+        add_noise = (timesteps > 0).view(-1, 1, 1, 1).to(x_t.dtype)
+        return mean + add_noise * torch.sqrt(variance) * noise
 
 
 def masked_vicreg_loss(
@@ -816,12 +1039,13 @@ class StructuralJEPAEngine:
         self,
         embed_dim: int = 256,
         ema_decay: float = 0.995,
-        diffusion_config: DiffusionConfig | None = None,
+        diffusion_config: DiffusionConfig | Dict[str, Any] | None = None,
         diffusion_loss_weight: float = 1.0,
         recon_loss_weight: float = 1.0,
         boundary_loss_weight: float = 2.0,
         backbone_loss_weight: float = 1.0,
         all_atom_geometry_loss_weight: float = 1.0,
+        spatial_representation: str = "local_frame",
     ):
         self.ema_decay = ema_decay
         self.diffusion_loss_weight = diffusion_loss_weight
@@ -830,7 +1054,10 @@ class StructuralJEPAEngine:
         self.backbone_loss_weight = backbone_loss_weight
         self.all_atom_geometry_loss_weight = all_atom_geometry_loss_weight
 
-        self.context_encoder = RigidResidueEncoder(embed_dim=embed_dim)
+        self.context_encoder = RigidResidueEncoder(
+            embed_dim=embed_dim,
+            representation=spatial_representation,
+        )
         self.predictor = JEPASequencePredictor(embed_dim=embed_dim)
         self.diffusion_head = CDRDiffusionHead(embed_dim=embed_dim, atom_count=37)
 
@@ -838,6 +1065,8 @@ class StructuralJEPAEngine:
         for param in self.target_encoder.parameters():
             param.requires_grad = False
 
+        if isinstance(diffusion_config, dict):
+            diffusion_config = DiffusionConfig(**diffusion_config)
         self.diffusion = GaussianDiffusionSchedule(diffusion_config or DiffusionConfig())
         self.global_sidechain_template_mean: torch.Tensor | None = None
         self.global_sidechain_template_count: torch.Tensor | None = None
@@ -873,10 +1102,25 @@ class StructuralJEPAEngine:
         context_coords = batch["context_coords"]
         cdr_mask = batch["cdr_mask"]
         residue_mask = batch["residue_mask"]
+        chain_index = batch["chain_index"]
 
         with torch.no_grad():
-            target_latents = self.target_encoder(target_coords, cdr_mask, is_context=False)
-        context_latents = self.context_encoder(context_coords, cdr_mask, is_context=True)
+            target_latents = self.target_encoder(
+                target_coords,
+                cdr_mask,
+                is_context=False,
+                atom_mask=batch["target_atom_mask"],
+                chain_index=chain_index,
+                residue_mask=residue_mask,
+            )
+        context_latents = self.context_encoder(
+            context_coords,
+            cdr_mask,
+            is_context=True,
+            atom_mask=batch["context_atom_mask"],
+            chain_index=chain_index,
+            residue_mask=residue_mask,
+        )
         pred_latents = self.predictor(context_latents, residue_mask=residue_mask)
         return pred_latents, target_latents
 
@@ -1203,9 +1447,7 @@ class StructuralJEPAEngine:
         else:
             diffusion_loss = eps_pred.sum() * 0.0
 
-        sqrt_alpha_bar = self.diffusion.sqrt_alpha_bar[timesteps].view(-1, 1, 1, 1)
-        sqrt_one_minus_alpha_bar = self.diffusion.sqrt_one_minus_alpha_bar[timesteps].view(-1, 1, 1, 1)
-        x0_local_pred = (noisy_coords - sqrt_one_minus_alpha_bar * eps_pred) / sqrt_alpha_bar.clamp_min(1e-8)
+        x0_local_pred = self.diffusion.predict_x0(noisy_coords, eps_pred, timesteps)
         x0_pred = x0_local_pred + anchor_ca.unsqueeze(-2)
 
         recon_total, atom_loss, coord_loss, residue_loss = atom37_reconstruction_loss(
@@ -1311,7 +1553,14 @@ class StructuralJEPAEngine:
         residue_mask = batch["residue_mask"]
         chain_index = batch["chain_index"]
 
-        context_latents = self.context_encoder(context_coords, cdr_mask, is_context=True)
+        context_latents = self.context_encoder(
+            context_coords,
+            cdr_mask,
+            is_context=True,
+            atom_mask=context_atom_mask,
+            chain_index=chain_index,
+            residue_mask=residue_mask,
+        )
         pred_latents = self.predictor(context_latents, residue_mask=residue_mask)
 
         anchor_ca = self._compute_ca_anchors(context_coords, cdr_mask, chain_index)
@@ -1325,19 +1574,7 @@ class StructuralJEPAEngine:
             t = torch.full((x_t.shape[0],), step, device=x_t.device, dtype=torch.long)
             eps_pred, atom_logits, residue_logits = self.diffusion_head(pred_latents, x_t, t)
 
-            alpha_t = self.diffusion.alphas[t].view(-1, 1, 1, 1)
-            alpha_bar_t = self.diffusion.alpha_bar[t].view(-1, 1, 1, 1)
-            beta_t = self.diffusion.betas[t].view(-1, 1, 1, 1)
-
-            mean = (1.0 / torch.sqrt(alpha_t)) * (x_t - (beta_t / torch.sqrt(1.0 - alpha_bar_t)) * eps_pred)
-            if step > 0:
-                z = torch.randn_like(x_t)
-                alpha_bar_prev = self.diffusion.alpha_bar[step - 1]
-                posterior_variance = beta_t * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar_t)
-                sigma = torch.sqrt(posterior_variance.clamp_min(1e-12))
-                x_t = mean + sigma * z
-            else:
-                x_t = mean
+            x_t = self.diffusion.p_sample(x_t, eps_pred, t)
 
             # Keep framework residues fixed; only denoise CDR positions.
             x_t = torch.where(loop_mask_4d, x_t, torch.zeros_like(x_t))
@@ -1521,12 +1758,13 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         self,
         embed_dim: int = 192,
         ema_decay: float = 0.995,
-        diffusion_config: DiffusionConfig | None = None,
+        diffusion_config: DiffusionConfig | Dict[str, Any] | None = None,
         diffusion_loss_weight: float = 1.0,
         recon_loss_weight: float = 1.0,
         boundary_loss_weight: float = 2.0,
         backbone_loss_weight: float = 1.0,
         use_amp: bool = True,
+        spatial_representation: str = "local_frame",
     ):
         self.ema_decay = ema_decay
         self.diffusion_loss_weight = diffusion_loss_weight
@@ -1541,7 +1779,11 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         self.backbone_atom_indices = tuple(ATOM_INDEX_MAP[name] for name in BACKBONE_ATOMS)
         backbone_atom_count = len(self.backbone_atom_indices)
 
-        self.context_encoder = RigidResidueEncoder(embed_dim=embed_dim, atom_count=backbone_atom_count)
+        self.context_encoder = RigidResidueEncoder(
+            embed_dim=embed_dim,
+            atom_count=backbone_atom_count,
+            representation=spatial_representation,
+        )
         self.predictor = JEPASequencePredictor(embed_dim=embed_dim)
         self.diffusion_head = CDRDiffusionHead(embed_dim=embed_dim, atom_count=backbone_atom_count)
 
@@ -1549,7 +1791,11 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         for param in self.target_encoder.parameters():
             param.requires_grad = False
 
-        self.diffusion = GaussianDiffusionSchedule(diffusion_config or DiffusionConfig(num_steps=100, beta_end=2e-2))
+        if isinstance(diffusion_config, dict):
+            diffusion_config = DiffusionConfig(**diffusion_config)
+        self.diffusion = GaussianDiffusionSchedule(
+            diffusion_config or DiffusionConfig(num_steps=100, beta_end=2e-2)
+        )
         self.global_sidechain_template_mean: torch.Tensor | None = None
         self.global_sidechain_template_count: torch.Tensor | None = None
 
@@ -1557,14 +1803,35 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         return _select_atom_subset(coords, atom_mask, self.backbone_atom_names)
 
     def _forward_latents(self, batch: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
-        target_coords, _ = self._backbone_only(batch["target_coords"], batch["target_atom_mask"])
-        context_coords, _ = self._backbone_only(batch["context_coords"], batch["context_atom_mask"])
+        target_coords, target_atom_mask = self._backbone_only(
+            batch["target_coords"],
+            batch["target_atom_mask"],
+        )
+        context_coords, context_atom_mask = self._backbone_only(
+            batch["context_coords"],
+            batch["context_atom_mask"],
+        )
         cdr_mask = batch["cdr_mask"]
         residue_mask = batch["residue_mask"]
+        chain_index = batch["chain_index"]
 
         with torch.no_grad():
-            target_latents = self.target_encoder(target_coords, cdr_mask, is_context=False)
-        context_latents = self.context_encoder(context_coords, cdr_mask, is_context=True)
+            target_latents = self.target_encoder(
+                target_coords,
+                cdr_mask,
+                is_context=False,
+                atom_mask=target_atom_mask,
+                chain_index=chain_index,
+                residue_mask=residue_mask,
+            )
+        context_latents = self.context_encoder(
+            context_coords,
+            cdr_mask,
+            is_context=True,
+            atom_mask=context_atom_mask,
+            chain_index=chain_index,
+            residue_mask=residue_mask,
+        )
         pred_latents = self.predictor(context_latents, residue_mask=residue_mask)
         return pred_latents, target_latents
 
@@ -1600,9 +1867,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         loop_mask_4d = (cdr_mask.unsqueeze(-1).unsqueeze(-1) & atom_present_4d).expand_as(eps_pred)
         diffusion_loss = F.mse_loss(eps_pred[loop_mask_4d], noise[loop_mask_4d]) if loop_mask_4d.any() else eps_pred.sum() * 0.0
 
-        sqrt_alpha_bar = self.diffusion.sqrt_alpha_bar[timesteps].view(-1, 1, 1, 1)
-        sqrt_one_minus_alpha_bar = self.diffusion.sqrt_one_minus_alpha_bar[timesteps].view(-1, 1, 1, 1)
-        x0_local_pred = (noisy_coords - sqrt_one_minus_alpha_bar * eps_pred) / sqrt_alpha_bar.clamp_min(1e-8)
+        x0_local_pred = self.diffusion.predict_x0(noisy_coords, eps_pred, timesteps)
         x0_pred = x0_local_pred + anchor_ca.unsqueeze(-2)
 
         recon_total, atom_loss, coord_loss, residue_loss = atom37_reconstruction_loss(
@@ -1746,7 +2011,14 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         chain_index = batch["chain_index"]
 
         context_coords, context_atom_mask = self._backbone_only(context_coords_37, context_atom_mask_37)
-        context_latents = self.context_encoder(context_coords, cdr_mask, is_context=True)
+        context_latents = self.context_encoder(
+            context_coords,
+            cdr_mask,
+            is_context=True,
+            atom_mask=context_atom_mask,
+            chain_index=chain_index,
+            residue_mask=residue_mask,
+        )
         pred_latents = self.predictor(context_latents, residue_mask=residue_mask)
 
         anchor_ca = self._compute_ca_anchors(context_coords_37, cdr_mask, chain_index)
@@ -1758,19 +2030,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             t = torch.full((x_t.shape[0],), step, device=x_t.device, dtype=torch.long)
             eps_pred, atom_logits, residue_logits = self.diffusion_head(pred_latents, x_t, t)
 
-            alpha_t = self.diffusion.alphas[t].view(-1, 1, 1, 1)
-            alpha_bar_t = self.diffusion.alpha_bar[t].view(-1, 1, 1, 1)
-            beta_t = self.diffusion.betas[t].view(-1, 1, 1, 1)
-
-            mean = (1.0 / torch.sqrt(alpha_t)) * (x_t - (beta_t / torch.sqrt(1.0 - alpha_bar_t)) * eps_pred)
-            if step > 0:
-                z = torch.randn_like(x_t)
-                alpha_bar_prev = self.diffusion.alpha_bar[step - 1]
-                posterior_variance = beta_t * (1.0 - alpha_bar_prev) / (1.0 - alpha_bar_t)
-                sigma = torch.sqrt(posterior_variance.clamp_min(1e-12))
-                x_t = mean + sigma * z
-            else:
-                x_t = mean
+            x_t = self.diffusion.p_sample(x_t, eps_pred, t)
 
             x_t = torch.where(loop_mask_4d, x_t, torch.zeros_like(x_t))
 
