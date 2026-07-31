@@ -820,6 +820,7 @@ def cdr_boundary_geometry_loss(
     cdr_mask: torch.Tensor,
     residue_mask: torch.Tensor,
     polymer_edge_mask: torch.Tensor,
+    atom_indices: Dict[str, int] | None = None,
 ) -> torch.Tensor:
     """
     Penalize chain-break artifacts at CDR boundaries.
@@ -827,8 +828,9 @@ def cdr_boundary_geometry_loss(
     Matches boundary C-N bond distances to target geometry for transitions:
     framework -> CDR and CDR -> framework.
     """
-    n_idx = ATOM_INDEX_MAP["N"]
-    c_idx = ATOM_INDEX_MAP["C"]
+    atom_indices = atom_indices or ATOM_INDEX_MAP
+    n_idx = atom_indices["N"]
+    c_idx = atom_indices["C"]
 
     bsz, seq_len, _, _ = pred_coords.shape
     if seq_len < 2:
@@ -926,72 +928,148 @@ def cdr_backbone_geometry_loss(
     cdr_mask: torch.Tensor,
     residue_mask: torch.Tensor,
     polymer_edge_mask: torch.Tensor,
+    atom_indices: Dict[str, int] | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Geometry regularization on CDR residues and neighboring peptide links.
 
-    Terms:
-    - Intra-residue backbone bond lengths (N-CA, CA-C)
-    - Intra-residue backbone bond angle (N-CA-C)
-    - Inter-residue backbone dihedral (CA_i, C_i, N_{i+1}, CA_{i+1})
+    Matches all peptide backbone bonds, angles, and phi/psi/omega torsions
+    touching a CDR residue to the native geometry.
     """
-    n_idx = ATOM_INDEX_MAP["N"]
-    ca_idx = ATOM_INDEX_MAP["CA"]
-    c_idx = ATOM_INDEX_MAP["C"]
+    atom_indices = atom_indices or ATOM_INDEX_MAP
+    n_idx = atom_indices["N"]
+    ca_idx = atom_indices["CA"]
+    c_idx = atom_indices["C"]
+    o_idx = atom_indices["O"]
 
-    backbone_present = (
-        (target_atom_mask[..., n_idx] > 0.5)
-        & (target_atom_mask[..., ca_idx] > 0.5)
-        & (target_atom_mask[..., c_idx] > 0.5)
-    )
-    cdr_token_mask = cdr_mask & residue_mask & backbone_present
+    pred = {
+        "N": pred_coords[..., n_idx, :],
+        "CA": pred_coords[..., ca_idx, :],
+        "C": pred_coords[..., c_idx, :],
+        "O": pred_coords[..., o_idx, :],
+    }
+    target = {
+        "N": target_coords[..., n_idx, :],
+        "CA": target_coords[..., ca_idx, :],
+        "C": target_coords[..., c_idx, :],
+        "O": target_coords[..., o_idx, :],
+    }
+    present = {
+        "N": target_atom_mask[..., n_idx] > 0.5,
+        "CA": target_atom_mask[..., ca_idx] > 0.5,
+        "C": target_atom_mask[..., c_idx] > 0.5,
+        "O": target_atom_mask[..., o_idx] > 0.5,
+    }
 
-    pred_n = pred_coords[..., n_idx, :]
-    pred_ca = pred_coords[..., ca_idx, :]
-    pred_c = pred_coords[..., c_idx, :]
+    zero = pred_coords.sum() * 0.0
+    cdr_tokens = cdr_mask & residue_mask
+    bond_terms: List[torch.Tensor] = []
+    for first, second in (("N", "CA"), ("CA", "C"), ("C", "O")):
+        mask = cdr_tokens & present[first] & present[second]
+        if mask.any():
+            bond_terms.append(
+                F.smooth_l1_loss(
+                    _bond_distance(pred[first], pred[second])[mask],
+                    _bond_distance(target[first], target[second])[mask],
+                )
+            )
 
-    tgt_n = target_coords[..., n_idx, :]
-    tgt_ca = target_coords[..., ca_idx, :]
-    tgt_c = target_coords[..., c_idx, :]
+    angle_terms: List[torch.Tensor] = []
+    for first, center, third in (("N", "CA", "C"), ("CA", "C", "O")):
+        mask = cdr_tokens & present[first] & present[center] & present[third]
+        if mask.any():
+            angle_terms.append(
+                F.smooth_l1_loss(
+                    _bond_angle(pred[first], pred[center], pred[third])[mask],
+                    _bond_angle(target[first], target[center], target[third])[mask],
+                )
+            )
 
-    if cdr_token_mask.any():
-        pred_n_ca = _bond_distance(pred_n, pred_ca)
-        pred_ca_c = _bond_distance(pred_ca, pred_c)
-        tgt_n_ca = _bond_distance(tgt_n, tgt_ca)
-        tgt_ca_c = _bond_distance(tgt_ca, tgt_c)
-
-        bond_loss = 0.5 * (
-            F.smooth_l1_loss(pred_n_ca[cdr_token_mask], tgt_n_ca[cdr_token_mask])
-            + F.smooth_l1_loss(pred_ca_c[cdr_token_mask], tgt_ca_c[cdr_token_mask])
-        )
-
-        pred_angle = _bond_angle(pred_n, pred_ca, pred_c)
-        tgt_angle = _bond_angle(tgt_n, tgt_ca, tgt_c)
-        angle_loss = F.smooth_l1_loss(pred_angle[cdr_token_mask], tgt_angle[cdr_token_mask])
-    else:
-        zero = pred_coords.sum() * 0.0
-        bond_loss = zero
-        angle_loss = zero
-
-    seq_len = pred_coords.shape[1]
-    if seq_len > 1:
+    torsion_terms: List[torch.Tensor] = []
+    if pred_coords.shape[1] > 1:
         edge_mask = (
             polymer_edge_mask
             & residue_mask[:, :-1]
             & residue_mask[:, 1:]
-            & backbone_present[:, :-1]
-            & backbone_present[:, 1:]
             & (cdr_mask[:, :-1] | cdr_mask[:, 1:])
         )
-        if edge_mask.any():
-            pred_phi = _dihedral(pred_ca[:, :-1], pred_c[:, :-1], pred_n[:, 1:], pred_ca[:, 1:])
-            tgt_phi = _dihedral(tgt_ca[:, :-1], tgt_c[:, :-1], tgt_n[:, 1:], tgt_ca[:, 1:])
-            delta = torch.atan2(torch.sin(pred_phi - tgt_phi), torch.cos(pred_phi - tgt_phi))
-            torsion_loss = F.smooth_l1_loss(delta[edge_mask], torch.zeros_like(delta[edge_mask]))
-        else:
-            torsion_loss = pred_coords.sum() * 0.0
-    else:
-        torsion_loss = pred_coords.sum() * 0.0
+
+        peptide_bond_mask = edge_mask & present["C"][:, :-1] & present["N"][:, 1:]
+        if peptide_bond_mask.any():
+            bond_terms.append(
+                F.smooth_l1_loss(
+                    _bond_distance(pred["C"][:, :-1], pred["N"][:, 1:])[peptide_bond_mask],
+                    _bond_distance(target["C"][:, :-1], target["N"][:, 1:])[peptide_bond_mask],
+                )
+            )
+
+        for pred_atoms, target_atoms, ca_present in (
+            (
+                (pred["CA"][:, :-1], pred["C"][:, :-1], pred["N"][:, 1:]),
+                (target["CA"][:, :-1], target["C"][:, :-1], target["N"][:, 1:]),
+                present["CA"][:, :-1],
+            ),
+            (
+                (pred["C"][:, :-1], pred["N"][:, 1:], pred["CA"][:, 1:]),
+                (target["C"][:, :-1], target["N"][:, 1:], target["CA"][:, 1:]),
+                present["CA"][:, 1:],
+            ),
+        ):
+            angle_mask = (
+                edge_mask
+                & present["C"][:, :-1]
+                & present["N"][:, 1:]
+                & ca_present
+            )
+            if angle_mask.any():
+                angle_terms.append(
+                    F.smooth_l1_loss(
+                        _bond_angle(*pred_atoms)[angle_mask],
+                        _bond_angle(*target_atoms)[angle_mask],
+                    )
+                )
+
+        backbone_edge_mask = (
+            edge_mask
+            & present["N"][:, :-1]
+            & present["CA"][:, :-1]
+            & present["C"][:, :-1]
+            & present["N"][:, 1:]
+            & present["CA"][:, 1:]
+            & present["C"][:, 1:]
+        )
+        if backbone_edge_mask.any():
+            torsions = (
+                (
+                    (pred["N"][:, :-1], pred["CA"][:, :-1], pred["C"][:, :-1], pred["N"][:, 1:]),
+                    (target["N"][:, :-1], target["CA"][:, :-1], target["C"][:, :-1], target["N"][:, 1:]),
+                ),
+                (
+                    (pred["CA"][:, :-1], pred["C"][:, :-1], pred["N"][:, 1:], pred["CA"][:, 1:]),
+                    (target["CA"][:, :-1], target["C"][:, :-1], target["N"][:, 1:], target["CA"][:, 1:]),
+                ),
+                (
+                    (pred["C"][:, :-1], pred["N"][:, 1:], pred["CA"][:, 1:], pred["C"][:, 1:]),
+                    (target["C"][:, :-1], target["N"][:, 1:], target["CA"][:, 1:], target["C"][:, 1:]),
+                ),
+            )
+            for pred_atoms, target_atoms in torsions:
+                pred_torsion = _dihedral(*pred_atoms)
+                target_torsion = _dihedral(*target_atoms)
+                delta = torch.atan2(
+                    torch.sin(pred_torsion - target_torsion),
+                    torch.cos(pred_torsion - target_torsion),
+                )
+                torsion_terms.append(
+                    F.smooth_l1_loss(
+                        delta[backbone_edge_mask],
+                        torch.zeros_like(delta[backbone_edge_mask]),
+                    )
+                )
+
+    bond_loss = torch.stack(bond_terms).mean() if bond_terms else zero
+    angle_loss = torch.stack(angle_terms).mean() if angle_terms else zero
+    torsion_loss = torch.stack(torsion_terms).mean() if torsion_terms else zero
 
     total = bond_loss + angle_loss + torsion_loss
     return total, bond_loss, angle_loss, torsion_loss
@@ -1004,7 +1082,7 @@ def cdr_all_atom_geometry_loss(
     cdr_mask: torch.Tensor,
     residue_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Match intramolecular atom-distance geometry for each CDR residue."""
+    """Match CDR intramolecular distances and preserve sidechain chirality."""
     token_mask = cdr_mask & residue_mask
     if not token_mask.any():
         return pred_coords.sum() * 0.0
@@ -1020,9 +1098,43 @@ def cdr_all_atom_geometry_loss(
         pred_dist.shape[-1], device=pred_dist.device, dtype=torch.bool
     ).unsqueeze(0)
 
-    if not pair_mask.any():
-        return pred_coords.sum() * 0.0
-    return F.smooth_l1_loss(pred_dist[pair_mask], target_dist[pair_mask])
+    distance_loss = (
+        F.smooth_l1_loss(pred_dist[pair_mask], target_dist[pair_mask])
+        if pair_mask.any()
+        else pred_coords.sum() * 0.0
+    )
+
+    n_idx = ATOM_INDEX_MAP["N"]
+    ca_idx = ATOM_INDEX_MAP["CA"]
+    c_idx = ATOM_INDEX_MAP["C"]
+    cb_idx = ATOM_INDEX_MAP["CB"]
+    chirality_mask = (
+        token_mask
+        & (target_atom_mask[..., n_idx] > 0.5)
+        & (target_atom_mask[..., ca_idx] > 0.5)
+        & (target_atom_mask[..., c_idx] > 0.5)
+        & (target_atom_mask[..., cb_idx] > 0.5)
+    )
+    if chirality_mask.any():
+        def signed_volume(coords):
+            ca = coords[..., ca_idx, :]
+            return (
+                torch.cross(
+                    coords[..., n_idx, :] - ca,
+                    coords[..., c_idx, :] - ca,
+                    dim=-1,
+                )
+                * (coords[..., cb_idx, :] - ca)
+            ).sum(dim=-1)
+
+        chirality_loss = F.smooth_l1_loss(
+            signed_volume(pred_coords)[chirality_mask],
+            signed_volume(target_coords)[chirality_mask],
+        )
+    else:
+        chirality_loss = pred_coords.sum() * 0.0
+
+    return distance_loss + 0.1 * chirality_loss
 
 
 class StructuralJEPAEngine:
@@ -1210,16 +1322,29 @@ class StructuralJEPAEngine:
         ca = coords[..., ca_idx, :]
         c = coords[..., c_idx, :]
 
+        finite_backbone = (
+            torch.isfinite(n).all(dim=-1)
+            & torch.isfinite(ca).all(dim=-1)
+            & torch.isfinite(c).all(dim=-1)
+        )
+        x_direction = c - ca
+        y_hint = n - ca
+        cross = torch.cross(x_direction, y_hint, dim=-1)
         has_backbone = (
             (atom_mask[..., n_idx] > 0.5)
             & (atom_mask[..., ca_idx] > 0.5)
             & (atom_mask[..., c_idx] > 0.5)
+            & finite_backbone
+            & (torch.linalg.vector_norm(x_direction, dim=-1) > 1e-6)
+            & (torch.linalg.vector_norm(cross, dim=-1) > 1e-6)
         )
 
-        x_axis = F.normalize(c - ca, dim=-1, eps=1e-8)
-        y_hint = F.normalize(n - ca, dim=-1, eps=1e-8)
+        x_axis = F.normalize(x_direction, dim=-1, eps=1e-8)
         z_axis = F.normalize(torch.cross(x_axis, y_hint, dim=-1), dim=-1, eps=1e-8)
         y_axis = F.normalize(torch.cross(z_axis, x_axis, dim=-1), dim=-1, eps=1e-8)
+        x_axis = torch.nan_to_num(x_axis)
+        y_axis = torch.nan_to_num(y_axis)
+        z_axis = torch.nan_to_num(z_axis)
         return ca, x_axis, y_axis, z_axis, has_backbone
 
     def _rebuild_sidechains_from_framework_templates(
@@ -1254,6 +1379,8 @@ class StructuralJEPAEngine:
 
         template_sum = torch.zeros((bsz, aa_count, atom_count, 3), device=device)
         template_count = torch.zeros((bsz, aa_count, atom_count), device=device)
+        generic_template_sum = torch.zeros((bsz, atom_count, 3), device=device)
+        generic_template_count = torch.zeros((bsz, atom_count), device=device)
 
         framework_mask = (~cdr_mask) & residue_mask & ctx_has_bb & (context_residue_ids >= 0)
         for b in range(bsz):
@@ -1273,6 +1400,8 @@ class StructuralJEPAEngine:
                     local = torch.stack((torch.dot(rel, x), torch.dot(rel, y), torch.dot(rel, z)))
                     template_sum[b, aa, atom_i] += local
                     template_count[b, aa, atom_i] += 1.0
+                    generic_template_sum[b, atom_i] += local
+                    generic_template_count[b, atom_i] += 1.0
 
         ca_pred, x_pred, y_pred, z_pred, pred_has_bb = self._compute_backbone_frames(
             loop_coords,
@@ -1282,6 +1411,15 @@ class StructuralJEPAEngine:
         allowed_atom_mask = RESIDUE_ALLOWED_ATOM_MASK.to(device)[pred_residue_ids]
         rebuilt_coords = loop_coords.clone()
         rebuilt_mask = pred_atom_mask.clone()
+        global_mean = None
+        global_count = None
+        if (
+            use_global_templates
+            and self.global_sidechain_template_mean is not None
+            and self.global_sidechain_template_count is not None
+        ):
+            global_mean = self.global_sidechain_template_mean.to(device)
+            global_count = self.global_sidechain_template_count.to(device)
 
         cdr_tokens = cdr_mask & residue_mask & pred_has_bb
         for b in range(bsz):
@@ -1299,16 +1437,16 @@ class StructuralJEPAEngine:
                         continue
                     if template_count[b, aa, atom_i] >= 1.0:
                         local = template_sum[b, aa, atom_i] / template_count[b, aa, atom_i]
-                    elif (
-                        use_global_templates
-                        and self.global_sidechain_template_mean is not None
-                        and self.global_sidechain_template_count is not None
-                    ):
-                        global_count = self.global_sidechain_template_count.to(device)
-                        if global_count[aa, atom_i] < 1.0:
-                            continue
-                        global_mean = self.global_sidechain_template_mean.to(device)
+                    elif global_count is not None and global_count[aa, atom_i] >= 1.0:
                         local = global_mean[aa, atom_i]
+                    elif (
+                        atom_i == ATOM_INDEX_MAP["CB"]
+                        and generic_template_count[b, atom_i] >= 1.0
+                    ):
+                        local = (
+                            generic_template_sum[b, atom_i]
+                            / generic_template_count[b, atom_i]
+                        )
                     else:
                         continue
 
@@ -1777,6 +1915,9 @@ class BackboneLoopEngine(StructuralJEPAEngine):
 
         self.backbone_atom_names = BACKBONE_ATOMS
         self.backbone_atom_indices = tuple(ATOM_INDEX_MAP[name] for name in BACKBONE_ATOMS)
+        self.backbone_atom_index_map = {
+            name: index for index, name in enumerate(self.backbone_atom_names)
+        }
         backbone_atom_count = len(self.backbone_atom_indices)
 
         self.context_encoder = RigidResidueEncoder(
@@ -1888,6 +2029,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             cdr_mask=cdr_mask,
             residue_mask=residue_mask,
             polymer_edge_mask=polymer_edge_mask,
+            atom_indices=self.backbone_atom_index_map,
         )
         backbone_total, bond_loss, angle_loss, torsion_loss = cdr_backbone_geometry_loss(
             pred_coords=x0_pred,
@@ -1896,6 +2038,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             cdr_mask=cdr_mask,
             residue_mask=residue_mask,
             polymer_edge_mask=polymer_edge_mask,
+            atom_indices=self.backbone_atom_index_map,
         )
 
         return {
@@ -2000,6 +2143,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         atom_presence_threshold: float = 0.5,
         sample_residues: bool = True,
         residue_temperature: float = 1.0,
+        rebuild_sidechains: bool = True,
         use_global_templates: bool = True,
     ) -> Dict[str, torch.Tensor]:
         self._set_eval()
@@ -2049,7 +2193,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             generated_coords[:, :, atom_idx, :] = torch.where(loop_mask_4d[..., 0], backbone_coords[:, :, local_idx, :], generated_coords[:, :, atom_idx, :])
             generated_atom_mask[:, :, atom_idx] = torch.where(cdr_mask, torch.ones_like(generated_atom_mask[:, :, atom_idx]), generated_atom_mask[:, :, atom_idx])
 
-        if self.global_sidechain_template_mean is not None and self.global_sidechain_template_count is not None:
+        if rebuild_sidechains:
             generated_coords, generated_atom_mask = self._rebuild_sidechains_from_framework_templates(
                 loop_coords=generated_coords,
                 pred_residue_ids=pred_residue_ids,
@@ -2088,6 +2232,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         atom_presence_threshold: float = 0.5,
         sample_residues: bool = True,
         residue_temperature: float = 1.0,
+        rebuild_sidechains: bool = True,
         use_global_templates: bool = True,
         infer_residues: bool = False,
     ) -> Path:
@@ -2097,6 +2242,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             atom_presence_threshold=atom_presence_threshold,
             sample_residues=sample_residues,
             residue_temperature=residue_temperature,
+            rebuild_sidechains=rebuild_sidechains,
             use_global_templates=use_global_templates,
         )
 
