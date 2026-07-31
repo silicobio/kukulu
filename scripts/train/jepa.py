@@ -60,10 +60,13 @@ def _sample_key_from_filename(path: Path) -> str:
 
 
 def _residue_key(info: Dict[str, Any]) -> Tuple[str, int, str]:
+    insertion = info.get("insertion", "")
+    if insertion is None or insertion != insertion:
+        insertion = ""
     return (
-        str(info["chain_id"]),
+        str(info["chain_id"]).strip(),
         int(info["residue_number"]),
-        str(info.get("insertion", "") or ""),
+        str(insertion).strip().upper(),
     )
 
 
@@ -100,6 +103,7 @@ def align_prepped_and_masked(
     masked_coords: torch.Tensor,
     masked_atom_mask: torch.Tensor,
     masked_info: List[Dict[str, Any]],
+    expected_cdr_keys: set[Tuple[str, int, str]] | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[Dict[str, Any]]]:
     """
     Align masked residues to prepped residue order.
@@ -110,27 +114,53 @@ def align_prepped_and_masked(
         cdr_mask: [L] True for residues removed by masking
         residue_info: metadata in prepped order
     """
-    masked_index = {_residue_key(meta): i for i, meta in enumerate(masked_info)}
+    prepped_keys = [_residue_key(meta) for meta in prepped_info]
+    masked_keys = [_residue_key(meta) for meta in masked_info]
+    if len(set(prepped_keys)) != len(prepped_keys):
+        raise ValueError("Prepared structure contains duplicate residue identifiers")
+    if len(set(masked_keys)) != len(masked_keys):
+        raise ValueError("Masked structure contains duplicate residue identifiers")
+
+    prepped_key_set = set(prepped_keys)
+    unexpected_masked = set(masked_keys) - prepped_key_set
+    if unexpected_masked:
+        raise ValueError(
+            f"Masked structure contains residues absent from prepared structure: "
+            f"{sorted(unexpected_masked)}"
+        )
+
+    masked_index = {key: i for i, key in enumerate(masked_keys)}
+    missing_keys = prepped_key_set - set(masked_keys)
+    if expected_cdr_keys is not None:
+        expected_cdr_keys = set(expected_cdr_keys)
+        if missing_keys != expected_cdr_keys:
+            missing_expected = expected_cdr_keys - missing_keys
+            unexpected_missing = missing_keys - expected_cdr_keys
+            raise ValueError(
+                "Prepared/masked residue difference does not match the requested CDR mask "
+                f"(present CDR residues={sorted(missing_expected)}, "
+                f"unexpected missing residues={sorted(unexpected_missing)})"
+            )
 
     context_coords = torch.zeros_like(prepped_coords)
     context_atom_mask = torch.zeros_like(prepped_atom_mask)
     cdr_mask = torch.zeros(prepped_coords.shape[0], dtype=torch.bool)
 
-    missing_chain_ids = set()
     for i, meta in enumerate(prepped_info):
         key = _residue_key(meta)
         masked_i = masked_index.get(key)
         if masked_i is None:
             cdr_mask[i] = True
-            missing_chain_ids.add(str(meta["chain_id"]))
         else:
+            prepared_name = _normalize_residue_name(meta.get("residue_name", "UNK"))
+            masked_name = _normalize_residue_name(masked_info[masked_i].get("residue_name", "UNK"))
+            if prepared_name != masked_name:
+                raise ValueError(
+                    f"Residue identity mismatch for {key}: "
+                    f"prepared={prepared_name}, masked={masked_name}"
+                )
             context_coords[i] = masked_coords[masked_i]
             context_atom_mask[i] = masked_atom_mask[masked_i]
-
-    if missing_chain_ids:
-        for i, meta in enumerate(prepped_info):
-            if str(meta["chain_id"]) not in missing_chain_ids:
-                cdr_mask[i] = False
 
     return context_coords, context_atom_mask, cdr_mask, prepped_info
 

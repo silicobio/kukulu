@@ -27,8 +27,13 @@ import torch
 from biopandas.pdb import PandasPdb
 
 from scripts.convert.atom37_torch import AA_TO_INDEX, ATOM_INDEX_MAP, coords_tensor_to_pdb
-from scripts.prepare.sequence import AA_3TO1, find_fv_and_cdrs, format_resnum, get_chain_sequence_with_resnums
-from scripts.prepare.structure import fix_structure, mask_cdrs, trim_to_fv
+from scripts.prepare.sequence import (
+    AA_3TO1,
+    find_fv_and_cdrs_from_ppdb,
+    format_resnum,
+    get_chain_sequence_with_resnums,
+)
+from scripts.prepare.structure import fix_structure, get_cdr_residue_keys, mask_cdrs, trim_to_fv
 from scripts.train.jepa import BackboneLoopEngine, StructuralJEPAEngine, align_prepped_and_masked
 from scripts.evaluate.haddock import haddock3_score
 
@@ -100,6 +105,7 @@ def _build_batch_from_ppdbs(
     masked_ppdb: PandasPdb,
     sample_name: str,
     device: torch.device,
+    expected_cdr_keys: set[Tuple[str, int, str]] | None = None,
 ) -> Dict[str, Any]:
     target_coords, target_atom_mask, target_info = _ppdb_to_tensors(prepared_ppdb)
     masked_coords, masked_atom_mask, masked_info = _ppdb_to_tensors(masked_ppdb)
@@ -111,6 +117,7 @@ def _build_batch_from_ppdbs(
         masked_coords,
         masked_atom_mask,
         masked_info,
+        expected_cdr_keys=expected_cdr_keys,
     )
 
     residue_len = int(context_coords.shape[0])
@@ -258,35 +265,36 @@ def generate(
 
         fixed_pdb_buffer = fix_structure(pdb_path, [h_chain, l_chain] + antigen_chains.split("|"))
         fixed_pdb_buffer.seek(0)
+        fixed_ppdb = PandasPdb().read_pdb_from_list(fixed_pdb_buffer.readlines())
 
-        fv_cdr_info = find_fv_and_cdrs(pdb_path, h_chain, l_chain)
+        fv_cdr_info = find_fv_and_cdrs_from_ppdb(fixed_ppdb, h_chain, l_chain)
         for key, value in fv_cdr_info.items():
             metadata[key] = format_resnum(value)
 
-        fv_h_start = int("".join(filter(str.isdigit, metadata["fv_h_start"])))
-        fv_h_end = int("".join(filter(str.isdigit, metadata["fv_h_end"])))
-        fv_l_start = int("".join(filter(str.isdigit, metadata["fv_l_start"])))
-        fv_l_end = int("".join(filter(str.isdigit, metadata["fv_l_end"])))
+        fv_h_start = fv_cdr_info["fv_h_start"]
+        fv_h_end = fv_cdr_info["fv_h_end"]
+        fv_l_start = fv_cdr_info["fv_l_start"]
+        fv_l_end = fv_cdr_info["fv_l_end"]
 
         cdr_bounds = {
             "h": [
                 (
-                    int("".join(filter(str.isdigit, metadata[f"cdrh{i}_start"]))),
-                    int("".join(filter(str.isdigit, metadata[f"cdrh{i}_end"]))),
+                    fv_cdr_info[f"cdrh{i}_start"],
+                    fv_cdr_info[f"cdrh{i}_end"],
                 )
                 for i in (1, 2, 3)
             ],
             "l": [
                 (
-                    int("".join(filter(str.isdigit, metadata[f"cdrl{i}_start"]))),
-                    int("".join(filter(str.isdigit, metadata[f"cdrl{i}_end"]))),
+                    fv_cdr_info[f"cdrl{i}_start"],
+                    fv_cdr_info[f"cdrl{i}_end"],
                 )
                 for i in (1, 2, 3)
             ],
         }
 
         prepared_atom_df = trim_to_fv(
-            fixed_pdb_buffer,
+            fixed_ppdb,
             h_chain,
             l_chain,
             fv_h_start,
@@ -303,6 +311,12 @@ def generate(
         metadata["input_l_seq"] = "".join(aa for _, aa in prepared_l_seq)
 
         masked_ppdb = mask_cdrs(prepared_ppdb, h_chain, l_chain, cdr_bounds)
+        expected_cdr_keys = get_cdr_residue_keys(
+            prepared_ppdb,
+            h_chain_id=h_chain,
+            l_chain_id=l_chain,
+            cdr_bounds=cdr_bounds,
+        )
 
         masked_h_seq = get_chain_sequence_with_resnums(masked_ppdb, h_chain, fill_gaps=True)
         masked_l_seq = get_chain_sequence_with_resnums(masked_ppdb, l_chain, fill_gaps=True)
@@ -321,6 +335,7 @@ def generate(
             masked_ppdb=masked_ppdb,
             sample_name=sample_name,
             device=resolved_device,
+            expected_cdr_keys=expected_cdr_keys,
         )
 
         generated = _call_generate_loops(

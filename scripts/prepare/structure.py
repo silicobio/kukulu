@@ -6,6 +6,19 @@ from pdbfixer import PDBFixer
 from openmm.app import PDBFile
 from biopandas.pdb import PandasPdb
 
+try:
+    from scripts.prepare.sequence import (
+        normalize_insertion_code,
+        parse_resnum,
+        residue_id_in_range,
+    )
+except ImportError:  # pragma: no cover - execution-context fallback
+    from prepare.sequence import (
+        normalize_insertion_code,
+        parse_resnum,
+        residue_id_in_range,
+    )
+
 
 
 def find_unneeded_chains(pdb_path, h_chain_id, l_chain_id, antigen_ids):
@@ -118,26 +131,65 @@ def remove_secondary_positions(pdb_buffer):
     return out
 
 
-def trim_to_fv(buffer, h_chain_id, l_chain_id, fv_h_start, fv_h_end, fv_l_start, fv_l_end):
+def trim_to_fv(structure, h_chain_id, l_chain_id, fv_h_start, fv_h_end, fv_l_start, fv_l_end):
     """Read the fixed structure from StringIO, keep only Fv-range residues on H/L chains,
     leave antigen chains untouched. Returns a PandasPdb object."""
-    buffer.seek(0)
-    ppdb = PandasPdb().read_pdb_from_list(buffer.readlines())
+    if isinstance(structure, PandasPdb):
+        ppdb = structure
+    else:
+        structure.seek(0)
+        ppdb = PandasPdb().read_pdb_from_list(structure.readlines())
+
+    fv_h_start = parse_resnum(fv_h_start)
+    fv_h_end = parse_resnum(fv_h_end)
+    fv_l_start = parse_resnum(fv_l_start)
+    fv_l_end = parse_resnum(fv_l_end)
     atom_df = ppdb.df['ATOM']
     to_drop = []
     ## Loop over rows to find unwanted ATOMS
     for index, row in atom_df.iterrows():
+        residue_id = (
+            int(row['residue_number']),
+            normalize_insertion_code(row['insertion']),
+        )
         if row['chain_id'] == h_chain_id:
-            if not fv_h_start <= row['residue_number'] <= fv_h_end:
+            if not residue_id_in_range(residue_id, fv_h_start, fv_h_end):
                 to_drop.append(index)
         if row['chain_id'] == l_chain_id:
-            if not fv_l_start <= row['residue_number'] <= fv_l_end:
+            if not residue_id_in_range(residue_id, fv_l_start, fv_l_end):
                 to_drop.append(index)
 
     ## Drop all gathered indices at once
     atom_df = atom_df.drop(index=to_drop)
     return atom_df
 
+
+
+def get_cdr_residue_keys(ppdb, h_chain_id, l_chain_id, cdr_bounds):
+    """Return insertion-aware residue keys selected by the CDR bounds."""
+    normalized_bounds = {
+        role: [(parse_resnum(start), parse_resnum(end)) for start, end in ranges]
+        for role, ranges in cdr_bounds.items()
+    }
+
+    keys = set()
+    residues = ppdb.df['ATOM'].drop_duplicates(
+        ["chain_id", "residue_number", "insertion"]
+    )
+    for _, row in residues.iterrows():
+        if row['chain_id'] == h_chain_id:
+            ranges = normalized_bounds['h']
+        elif row['chain_id'] == l_chain_id:
+            ranges = normalized_bounds['l']
+        else:
+            continue
+        residue_id = (
+            int(row['residue_number']),
+            normalize_insertion_code(row['insertion']),
+        )
+        if any(residue_id_in_range(residue_id, start, end) for start, end in ranges):
+            keys.add((str(row['chain_id']), residue_id[0], residue_id[1]))
+    return keys
 
 
 def mask_cdrs(ppdb, h_chain_id, l_chain_id, cdr_bounds):
@@ -151,15 +203,20 @@ def mask_cdrs(ppdb, h_chain_id, l_chain_id, cdr_bounds):
         masked.df[key] = value.copy()
 
     atom_df = masked.df['ATOM']
+    cdr_keys = get_cdr_residue_keys(
+        masked,
+        h_chain_id=h_chain_id,
+        l_chain_id=l_chain_id,
+        cdr_bounds=cdr_bounds,
+    )
 
-    def is_cdr(row):
-        if row['chain_id'] == h_chain_id:
-            ranges = cdr_bounds['h']
-        elif row['chain_id'] == l_chain_id:
-            ranges = cdr_bounds['l']
-        else:
-            return False
-        return any(start <= row['residue_number'] <= end for start, end in ranges)
-
-    masked.df['ATOM'] = atom_df[~atom_df.apply(is_cdr, axis=1)].reset_index(drop=True)
+    row_keys = atom_df.apply(
+        lambda row: (
+            str(row['chain_id']),
+            int(row['residue_number']),
+            normalize_insertion_code(row['insertion']),
+        ),
+        axis=1,
+    )
+    masked.df['ATOM'] = atom_df[~row_keys.isin(cdr_keys)].reset_index(drop=True)
     return masked
