@@ -14,9 +14,8 @@ else:
     REPO_ROOT = Path(__file__).resolve().parents[2]
 
 import openpyxl
-import torch
 
-from scripts.infer.generate import generate
+from scripts.infer.generate import generate, load_checkpoint
 from scripts.evaluate.structure_metrics import cdr_structure_metrics
 from scripts.train.split import (
     assert_checkpoint_is_leakage_safe,
@@ -100,7 +99,7 @@ def run(
             raise KeyError(f"No benchmark reference sequence found for {pdb_path.name}")
         benchmark_samples.append(references[pdb_id])
 
-    checkpoint = torch.load(str(checkpoint_path), map_location="cpu")
+    checkpoint = load_checkpoint(checkpoint_path, map_location="cpu")
     if allow_unverified_checkpoint:
         try:
             assert_checkpoint_is_leakage_safe(checkpoint, benchmark_samples)

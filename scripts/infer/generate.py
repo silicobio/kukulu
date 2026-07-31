@@ -7,6 +7,7 @@ import importlib
 import inspect
 import sys
 import traceback
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -22,11 +23,15 @@ if __package__ in (None, ""):
     if scripts_root_str not in sys.path:
         sys.path.insert(0, scripts_root_str)
 
-import numpy as np
 import torch
 from biopandas.pdb import PandasPdb
 
-from scripts.convert.atom37_torch import AA_TO_INDEX, ATOM_INDEX_MAP, coords_tensor_to_pdb
+from scripts.convert.atom37_torch import (
+    AA_TO_INDEX,
+    ATOM_INDEX_MAP,
+    coords_tensor_to_pdb,
+    ppdb_to_tensor,
+)
 from scripts.prepare.sequence import (
     AA_3TO1,
     find_fv_and_cdrs_from_ppdb,
@@ -38,8 +43,23 @@ from scripts.train.jepa import BackboneLoopEngine, StructuralJEPAEngine, align_p
 from scripts.evaluate.haddock import haddock3_score
 
 
-def _load_engine(checkpoint_path: str | Path, device: torch.device):
-    ckpt = torch.load(str(checkpoint_path), map_location=device)
+def load_checkpoint(path: str | Path, map_location):
+    """Load tensor-only checkpoints without permitting arbitrary pickle globals."""
+    try:
+        return torch.load(str(path), map_location=map_location, weights_only=True)
+    except TypeError:  # pragma: no cover - compatibility with older PyTorch
+        return torch.load(str(path), map_location=map_location)
+
+
+@lru_cache(maxsize=4)
+def _load_engine_cached(
+    checkpoint_path: str,
+    checkpoint_mtime_ns: int,
+    device_name: str,
+):
+    del checkpoint_mtime_ns
+    device = torch.device(device_name)
+    ckpt = load_checkpoint(checkpoint_path, map_location=device)
     model_config = dict(ckpt.get("model_config") or {})
 
     context_state = ckpt.get("context_encoder", {})
@@ -67,7 +87,13 @@ def _load_engine(checkpoint_path: str | Path, device: torch.device):
                 "beta_start": 1e-4,
                 "beta_end": 2e-2,
             }
-        model_config.setdefault("diffusion_config", legacy_diffusion)
+        configured_diffusion = model_config.get("diffusion_config")
+        if isinstance(configured_diffusion, dict):
+            configured_diffusion = dict(configured_diffusion)
+            configured_diffusion.setdefault("schedule", "linear")
+            model_config["diffusion_config"] = configured_diffusion
+        else:
+            model_config.setdefault("diffusion_config", legacy_diffusion)
 
     if full_atom_encoder:
         engine = StructuralJEPAEngine(**model_config).to(device)
@@ -85,45 +111,14 @@ def _load_engine(checkpoint_path: str | Path, device: torch.device):
     return engine
 
 
+def _load_engine(checkpoint_path: str | Path, device: torch.device):
+    path = Path(checkpoint_path).expanduser().resolve()
+    return _load_engine_cached(str(path), path.stat().st_mtime_ns, str(device))
+
+
 def _ppdb_to_tensors(ppdb: PandasPdb) -> Tuple[torch.Tensor, torch.Tensor, List[Dict[str, Any]]]:
     """Convert a PandasPdb ATOM table to atom37 tensors in residue order."""
-    atom_df = ppdb.df["ATOM"]
-    residues = atom_df.groupby(
-        ["chain_id", "residue_number", "residue_name", "insertion"],
-        sort=False,
-    )
-
-    all_coords = []
-    all_masks = []
-    residue_info: List[Dict[str, Any]] = []
-
-    for (chain_id, res_num, res_name, insertion), group in residues:
-        res_coords = np.zeros((37, 3), dtype=np.float32)
-        res_mask = np.zeros((37,), dtype=np.float32)
-
-        for _, row in group.iterrows():
-            atom_name = str(row["atom_name"]).strip()
-            atom_idx = ATOM_INDEX_MAP.get(atom_name)
-            if atom_idx is None:
-                continue
-
-            res_coords[atom_idx] = [row["x_coord"], row["y_coord"], row["z_coord"]]
-            res_mask[atom_idx] = 1.0
-
-        all_coords.append(res_coords)
-        all_masks.append(res_mask)
-        residue_info.append(
-            {
-                "residue_name": str(res_name),
-                "chain_id": str(chain_id),
-                "residue_number": int(res_num),
-                "insertion": str(insertion or ""),
-            }
-        )
-
-    coords_tensor = torch.tensor(np.asarray(all_coords), dtype=torch.float32)
-    mask_tensor = torch.tensor(np.asarray(all_masks), dtype=torch.float32)
-    return coords_tensor, mask_tensor, residue_info
+    return ppdb_to_tensor(ppdb)
 
 
 def _build_batch_from_ppdbs(
@@ -254,6 +249,95 @@ def _call_generate_loops(
     return engine.generate_loops(batch, **supported_kwargs)
 
 
+@lru_cache(maxsize=16)
+def _prepare_generation_inputs_cached(
+    pdb_path: str,
+    pdb_mtime_ns: int,
+    pdb_size: int,
+    h_chain: str,
+    l_chain: str,
+    antigen_chain_ids: Tuple[str, ...],
+):
+    """Prepare immutable model inputs once per source structure and chain set."""
+    del pdb_mtime_ns, pdb_size
+    fixed_pdb_buffer = fix_structure(
+        Path(pdb_path),
+        [h_chain, l_chain, *antigen_chain_ids],
+    )
+    fixed_pdb_buffer.seek(0)
+    fixed_ppdb = PandasPdb().read_pdb_from_list(fixed_pdb_buffer.readlines())
+
+    fv_cdr_info = find_fv_and_cdrs_from_ppdb(fixed_ppdb, h_chain, l_chain)
+    cdr_bounds = {
+        "h": [
+            (
+                fv_cdr_info[f"cdrh{index}_start"],
+                fv_cdr_info[f"cdrh{index}_end"],
+            )
+            for index in (1, 2, 3)
+        ],
+        "l": [
+            (
+                fv_cdr_info[f"cdrl{index}_start"],
+                fv_cdr_info[f"cdrl{index}_end"],
+            )
+            for index in (1, 2, 3)
+        ],
+    }
+    prepared_atom_df = trim_to_fv(
+        fixed_ppdb,
+        h_chain,
+        l_chain,
+        fv_cdr_info["fv_h_start"],
+        fv_cdr_info["fv_h_end"],
+        fv_cdr_info["fv_l_start"],
+        fv_cdr_info["fv_l_end"],
+    )
+    prepared_ppdb = PandasPdb()
+    prepared_ppdb.df["ATOM"] = prepared_atom_df
+    masked_ppdb = mask_cdrs(prepared_ppdb, h_chain, l_chain, cdr_bounds)
+    expected_cdr_keys = frozenset(
+        get_cdr_residue_keys(
+            prepared_ppdb,
+            h_chain_id=h_chain,
+            l_chain_id=l_chain,
+            cdr_bounds=cdr_bounds,
+        )
+    )
+
+    prepared_h_seq = get_chain_sequence_with_resnums(
+        prepared_ppdb,
+        h_chain,
+        fill_gaps=True,
+    )
+    prepared_l_seq = get_chain_sequence_with_resnums(
+        prepared_ppdb,
+        l_chain,
+        fill_gaps=True,
+    )
+    masked_h_seq = get_chain_sequence_with_resnums(
+        masked_ppdb,
+        h_chain,
+        fill_gaps=True,
+    )
+    masked_l_seq = get_chain_sequence_with_resnums(
+        masked_ppdb,
+        l_chain,
+        fill_gaps=True,
+    )
+    prep_metadata = {
+        **{
+            key: format_resnum(value)
+            for key, value in fv_cdr_info.items()
+        },
+        "input_h_seq": "".join(aa for _, aa in prepared_h_seq),
+        "input_l_seq": "".join(aa for _, aa in prepared_l_seq),
+        "masked_h_seq": "".join(aa for _, aa in masked_h_seq),
+        "masked_l_seq": "".join(aa for _, aa in masked_l_seq),
+    }
+    return prepared_ppdb, masked_ppdb, expected_cdr_keys, prep_metadata
+
+
 def generate(
     checkpoint_path: str | Path,
     pdb_path: str | Path,
@@ -275,7 +359,7 @@ def generate(
     """
     resolved_device = torch.device(device if device == "cpu" or torch.cuda.is_available() else "cpu")
 
-    pdb_path = Path(pdb_path)
+    pdb_path = Path(pdb_path).expanduser().resolve()
     sample_name = pdb_path.stem
 
     metadata: Dict[str, Any] = {
@@ -288,66 +372,21 @@ def generate(
 
     try:
         engine = _load_engine(checkpoint_path=checkpoint_path, device=resolved_device)
-
-        fixed_pdb_buffer = fix_structure(pdb_path, [h_chain, l_chain] + antigen_chains.split("|"))
-        fixed_pdb_buffer.seek(0)
-        fixed_ppdb = PandasPdb().read_pdb_from_list(fixed_pdb_buffer.readlines())
-
-        fv_cdr_info = find_fv_and_cdrs_from_ppdb(fixed_ppdb, h_chain, l_chain)
-        for key, value in fv_cdr_info.items():
-            metadata[key] = format_resnum(value)
-
-        fv_h_start = fv_cdr_info["fv_h_start"]
-        fv_h_end = fv_cdr_info["fv_h_end"]
-        fv_l_start = fv_cdr_info["fv_l_start"]
-        fv_l_end = fv_cdr_info["fv_l_end"]
-
-        cdr_bounds = {
-            "h": [
-                (
-                    fv_cdr_info[f"cdrh{i}_start"],
-                    fv_cdr_info[f"cdrh{i}_end"],
-                )
-                for i in (1, 2, 3)
-            ],
-            "l": [
-                (
-                    fv_cdr_info[f"cdrl{i}_start"],
-                    fv_cdr_info[f"cdrl{i}_end"],
-                )
-                for i in (1, 2, 3)
-            ],
-        }
-
-        prepared_atom_df = trim_to_fv(
-            fixed_ppdb,
+        pdb_stat = pdb_path.stat()
+        (
+            prepared_ppdb,
+            masked_ppdb,
+            expected_cdr_keys,
+            prep_metadata,
+        ) = _prepare_generation_inputs_cached(
+            str(pdb_path),
+            pdb_stat.st_mtime_ns,
+            pdb_stat.st_size,
             h_chain,
             l_chain,
-            fv_h_start,
-            fv_h_end,
-            fv_l_start,
-            fv_l_end,
+            tuple(antigen_chains.split("|")),
         )
-        prepared_ppdb = PandasPdb()
-        prepared_ppdb.df["ATOM"] = prepared_atom_df
-
-        prepared_h_seq = get_chain_sequence_with_resnums(prepared_ppdb, h_chain, fill_gaps=True)
-        prepared_l_seq = get_chain_sequence_with_resnums(prepared_ppdb, l_chain, fill_gaps=True)
-        metadata["input_h_seq"] = "".join(aa for _, aa in prepared_h_seq)
-        metadata["input_l_seq"] = "".join(aa for _, aa in prepared_l_seq)
-
-        masked_ppdb = mask_cdrs(prepared_ppdb, h_chain, l_chain, cdr_bounds)
-        expected_cdr_keys = get_cdr_residue_keys(
-            prepared_ppdb,
-            h_chain_id=h_chain,
-            l_chain_id=l_chain,
-            cdr_bounds=cdr_bounds,
-        )
-
-        masked_h_seq = get_chain_sequence_with_resnums(masked_ppdb, h_chain, fill_gaps=True)
-        masked_l_seq = get_chain_sequence_with_resnums(masked_ppdb, l_chain, fill_gaps=True)
-        metadata["masked_h_seq"] = "".join(aa for _, aa in masked_h_seq)
-        metadata["masked_l_seq"] = "".join(aa for _, aa in masked_l_seq)
+        metadata.update(prep_metadata)
 
     except Exception as exc:
         metadata["errors"].append(str(exc))

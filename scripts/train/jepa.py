@@ -474,7 +474,9 @@ class RigidResidueEncoder(nn.Module):
         residue_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, atom_count, xyz = coords.shape
-        if atom_mask is None:
+        if self.representation == "legacy_cartesian":
+            atom_mask = coords.abs().sum(dim=-1) > 1e-6
+        elif atom_mask is None:
             atom_mask = coords.abs().sum(dim=-1) > 1e-6
         atom_mask = atom_mask > 0.5
         if residue_mask is None:
@@ -722,7 +724,6 @@ class GaussianDiffusionSchedule:
         noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
         beta_t = self.betas[timesteps].view(-1, 1, 1, 1)
-        alpha_t = self.alphas[timesteps].view(-1, 1, 1, 1)
         alpha_bar_t = self.alpha_bar[timesteps].view(-1, 1, 1, 1)
         mean = self.sqrt_recip_alpha[timesteps].view(-1, 1, 1, 1) * (
             x_t - (beta_t / torch.sqrt(1.0 - alpha_bar_t).clamp_min(1e-8)) * eps_pred
@@ -1241,6 +1242,8 @@ class StructuralJEPAEngine:
         context_coords: torch.Tensor,
         cdr_mask: torch.Tensor,
         chain_index: torch.Tensor,
+        context_atom_mask: torch.Tensor | None = None,
+        residue_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Build per-residue anchor positions from nearest non-CDR residues.
@@ -1250,38 +1253,19 @@ class StructuralJEPAEngine:
         """
         ca_idx = ATOM_INDEX_MAP["CA"]
         ca_coords = context_coords[:, :, ca_idx, :]
-        anchors = ca_coords.clone()
-
-        bsz, seq_len, _ = ca_coords.shape
-        for b in range(bsz):
-            for i in range(seq_len):
-                if not cdr_mask[b, i]:
-                    continue
-
-                chain = chain_index[b, i]
-
-                left = i - 1
-                while left >= 0 and chain_index[b, left] == chain and bool(cdr_mask[b, left]):
-                    left -= 1
-                if left >= 0 and chain_index[b, left] != chain:
-                    left = -1
-
-                right = i + 1
-                while right < seq_len and chain_index[b, right] == chain and bool(cdr_mask[b, right]):
-                    right += 1
-                if right < seq_len and chain_index[b, right] != chain:
-                    right = seq_len
-
-                if left >= 0 and right < seq_len:
-                    left_ca = ca_coords[b, left]
-                    right_ca = ca_coords[b, right]
-                    frac = float(i - left) / float(right - left)
-                    anchors[b, i] = left_ca + frac * (right_ca - left_ca)
-                elif left >= 0:
-                    anchors[b, i] = ca_coords[b, left]
-                elif right < seq_len:
-                    anchors[b, i] = ca_coords[b, right]
-
+        if residue_mask is None:
+            residue_mask = chain_index >= 0
+        if context_atom_mask is None:
+            ca_present = torch.linalg.vector_norm(ca_coords, dim=-1) > 1e-8
+        else:
+            ca_present = context_atom_mask[:, :, ca_idx] > 0.5
+        anchors, _ = _interpolate_masked_positions(
+            positions=ca_coords,
+            cdr_mask=cdr_mask,
+            chain_index=chain_index,
+            residue_mask=residue_mask,
+            position_mask=ca_present,
+        )
         return anchors
 
     def _project_loop_coords_to_anchors(
@@ -1301,7 +1285,7 @@ class StructuralJEPAEngine:
         pred_ca = loop_coords[:, :, ca_idx, :]
         offset = pred_ca - anchor_ca
         dist = torch.norm(offset, dim=-1, keepdim=True)
-        scale = torch.clamp(max_ca_offset / (dist + 1e-8), max=1.0)
+        scale = torch.clamp(max_ca_offset / dist.clamp_min(1e-8), max=1.0)
         corrected_ca = anchor_ca + offset * scale
 
         residue_shift = (corrected_ca - pred_ca).unsqueeze(-2)
@@ -1569,7 +1553,13 @@ class StructuralJEPAEngine:
             dtype=torch.long,
         )
 
-        anchor_ca = self._compute_ca_anchors(batch["context_coords"], cdr_mask, chain_index)
+        anchor_ca = self._compute_ca_anchors(
+            batch["context_coords"],
+            cdr_mask,
+            chain_index,
+            context_atom_mask=batch["context_atom_mask"],
+            residue_mask=residue_mask,
+        )
         atom_present_4d = (target_atom_mask > 0.5).unsqueeze(-1)
         local_target_coords = (target_coords - anchor_ca.unsqueeze(-2)) * atom_present_4d
         noise = torch.randn_like(local_target_coords)
@@ -1701,7 +1691,13 @@ class StructuralJEPAEngine:
         )
         pred_latents = self.predictor(context_latents, residue_mask=residue_mask)
 
-        anchor_ca = self._compute_ca_anchors(context_coords, cdr_mask, chain_index)
+        anchor_ca = self._compute_ca_anchors(
+            context_coords,
+            cdr_mask,
+            chain_index,
+            context_atom_mask=context_atom_mask,
+            residue_mask=residue_mask,
+        )
         x_t = torch.randn_like(context_coords)
         loop_mask_4d = cdr_mask.unsqueeze(-1).unsqueeze(-1)
         x_t = torch.where(loop_mask_4d, x_t, torch.zeros_like(x_t))
@@ -1998,7 +1994,13 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         )
 
         context_coords, _ = self._backbone_only(batch["context_coords"], batch["context_atom_mask"])
-        anchor_ca = self._compute_ca_anchors(batch["context_coords"], cdr_mask, chain_index)
+        anchor_ca = self._compute_ca_anchors(
+            batch["context_coords"],
+            cdr_mask,
+            chain_index,
+            context_atom_mask=batch["context_atom_mask"],
+            residue_mask=residue_mask,
+        )
         atom_present_4d = (target_atom_mask > 0.5).unsqueeze(-1)
         local_target_coords = (target_coords - anchor_ca.unsqueeze(-2)) * atom_present_4d
         noise = torch.randn_like(local_target_coords)
@@ -2165,7 +2167,13 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         )
         pred_latents = self.predictor(context_latents, residue_mask=residue_mask)
 
-        anchor_ca = self._compute_ca_anchors(context_coords_37, cdr_mask, chain_index)
+        anchor_ca = self._compute_ca_anchors(
+            context_coords_37,
+            cdr_mask,
+            chain_index,
+            context_atom_mask=context_atom_mask_37,
+            residue_mask=residue_mask,
+        )
         x_t = torch.randn_like(context_coords)
         loop_mask_4d = cdr_mask.unsqueeze(-1).unsqueeze(-1)
         x_t = torch.where(loop_mask_4d, x_t, torch.zeros_like(x_t))

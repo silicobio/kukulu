@@ -1,6 +1,8 @@
 import torch
 import pandas as pd
 import numpy as np
+from functools import lru_cache
+from pathlib import Path
 from biopandas.pdb import PandasPdb
 from typing import Tuple, List, Dict, Optional
 
@@ -270,6 +272,81 @@ def infer_residue_from_atoms(atom_set: set) -> str:
 # PDB -> tensors
 # =============================================================================
 
+def ppdb_to_tensor(ppdb: PandasPdb) -> Tuple[torch.Tensor, torch.Tensor, List[Dict]]:
+    """Convert an already parsed PandasPdb object to atom37 tensors."""
+    df = ppdb.df["ATOM"]
+    residues = df.groupby(
+        ["chain_id", "residue_number", "residue_name", "insertion"],
+        sort=False,
+        dropna=False,
+    )
+
+    all_coords = []
+    all_masks = []
+    residue_info = []
+    for (chain_id, res_num, res_name, insertion), group in residues:
+        res_coords = np.zeros((37, 3), dtype=np.float32)
+        res_mask = np.zeros((37,), dtype=np.float32)
+        selected_altloc_rank: Dict[int, int] = {}
+
+        for row in group.itertuples(index=False):
+            atom_name = str(row.atom_name).strip()
+            atom_index = ATOM_INDEX_MAP.get(atom_name)
+            if atom_index is None:
+                continue
+
+            alt_loc = getattr(row, "alt_loc", "")
+            if alt_loc is None or alt_loc != alt_loc:
+                alt_loc = ""
+            alt_loc = str(alt_loc).strip()
+            if alt_loc not in {"", "A"}:
+                continue
+            altloc_rank = 0 if alt_loc == "" else 1
+            if selected_altloc_rank.get(atom_index, 2) <= altloc_rank:
+                continue
+
+            res_coords[atom_index] = [row.x_coord, row.y_coord, row.z_coord]
+            res_mask[atom_index] = 1.0
+            selected_altloc_rank[atom_index] = altloc_rank
+
+        all_coords.append(res_coords)
+        all_masks.append(res_mask)
+        if insertion is None or insertion != insertion:
+            insertion = ""
+        residue_info.append(
+            {
+                "residue_name": str(res_name).strip().upper(),
+                "chain_id": str(chain_id).strip(),
+                "residue_number": int(res_num),
+                "insertion": str(insertion).strip().upper(),
+            }
+        )
+
+    if not all_coords:
+        raise ValueError("PDB contains no ATOM residues")
+    return (
+        torch.from_numpy(np.stack(all_coords)),
+        torch.from_numpy(np.stack(all_masks)),
+        residue_info,
+    )
+
+
+def _load_pdb_as_tensor_uncached(
+    resolved_path: str,
+) -> Tuple[torch.Tensor, torch.Tensor, List[Dict]]:
+    return ppdb_to_tensor(PandasPdb().read_pdb(resolved_path))
+
+
+@lru_cache(maxsize=64)
+def _load_pdb_as_tensor_cached(
+    resolved_path: str,
+    mtime_ns: int,
+    file_size: int,
+) -> Tuple[torch.Tensor, torch.Tensor, List[Dict]]:
+    del mtime_ns, file_size
+    return _load_pdb_as_tensor_uncached(resolved_path)
+
+
 def load_pdb_as_tensor(pdb_path: str) -> Tuple[torch.Tensor, torch.Tensor, List[Dict]]:
     """
     Load a PDB file into fixed-size atom tensors.
@@ -291,60 +368,9 @@ def load_pdb_as_tensor(pdb_path: str) -> Tuple[torch.Tensor, torch.Tensor, List[
         Metadata required to reconstruct the original PDB.
         Each dict contains: residue_name, chain_id, residue_number, insertion
     """
-    ppdb = PandasPdb().read_pdb(pdb_path)
-    df = ppdb.df["ATOM"]
-
-    residues = df.groupby(
-        ["chain_id", "residue_number", "residue_name", "insertion"],
-        sort=False,
-    )
-
-    all_coords = []
-    all_masks = []
-    residue_info = []
-
-    for (chain_id, res_num, res_name, insertion), group in residues:
-
-        res_coords = np.zeros((37, 3), dtype=np.float32)
-        res_mask = np.zeros((37,), dtype=np.float32)
-
-        for _, row in group.iterrows():
-            atom_name = row["atom_name"].strip()
-
-            if atom_name in ATOM_INDEX_MAP:
-                idx = ATOM_INDEX_MAP[atom_name]
-
-                res_coords[idx] = [
-                    row["x_coord"],
-                    row["y_coord"],
-                    row["z_coord"],
-                ]
-
-                res_mask[idx] = 1.0
-
-        all_coords.append(res_coords)
-        all_masks.append(res_mask)
-
-        residue_info.append(
-            {
-                "residue_name": res_name,
-                "chain_id": chain_id,
-                "residue_number": int(res_num),
-                "insertion": insertion,
-            }
-        )
-
-    coords_tensor = torch.tensor(
-        np.array(all_coords),
-        dtype=torch.float32,
-    )
-
-    mask_tensor = torch.tensor(
-        np.array(all_masks),
-        dtype=torch.float32,
-    )
-
-    return coords_tensor, mask_tensor, residue_info
+    path = Path(pdb_path).expanduser().resolve()
+    stat = path.stat()
+    return _load_pdb_as_tensor_cached(str(path), stat.st_mtime_ns, stat.st_size)
 
 
 # =============================================================================
