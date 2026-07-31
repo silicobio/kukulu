@@ -656,6 +656,7 @@ class DiffusionConfig:
     beta_end: float = 5e-2
     cosine_s: float = 0.008
     max_beta: float = 0.999
+    auxiliary_min_snr: float = 0.1
 
 
 class GaussianDiffusionSchedule:
@@ -665,6 +666,8 @@ class GaussianDiffusionSchedule:
         self.config = config
         if config.num_steps < 2:
             raise ValueError("Diffusion requires at least two steps")
+        if not math.isfinite(config.auxiliary_min_snr) or config.auxiliary_min_snr < 0.0:
+            raise ValueError("auxiliary_min_snr must be finite and non-negative")
         if config.schedule == "linear":
             betas = torch.linspace(config.beta_start, config.beta_end, config.num_steps)
         elif config.schedule == "cosine":
@@ -1167,6 +1170,7 @@ class StructuralJEPAEngine:
         backbone_loss_weight: float = 1.0,
         all_atom_geometry_loss_weight: float = 1.0,
         spatial_representation: str = "local_frame",
+        diffusion_coordinate_frame: str | None = None,
     ):
         self.ema_decay = ema_decay
         self.diffusion_loss_weight = diffusion_loss_weight
@@ -1174,6 +1178,17 @@ class StructuralJEPAEngine:
         self.boundary_loss_weight = boundary_loss_weight
         self.backbone_loss_weight = backbone_loss_weight
         self.all_atom_geometry_loss_weight = all_atom_geometry_loss_weight
+        if diffusion_coordinate_frame is None:
+            diffusion_coordinate_frame = (
+                "global"
+                if spatial_representation == "legacy_cartesian"
+                else "framework"
+            )
+        if diffusion_coordinate_frame not in {"framework", "global"}:
+            raise ValueError(
+                f"Unsupported diffusion coordinate frame: {diffusion_coordinate_frame}"
+            )
+        self.diffusion_coordinate_frame = diffusion_coordinate_frame
 
         self.context_encoder = RigidResidueEncoder(
             embed_dim=embed_dim,
@@ -1275,6 +1290,111 @@ class StructuralJEPAEngine:
             position_mask=ca_present,
         )
         return anchors
+
+    def _compute_diffusion_frame(
+        self,
+        context_coords: torch.Tensor,
+        context_atom_mask: torch.Tensor,
+        cdr_mask: torch.Tensor,
+        chain_index: torch.Tensor,
+        residue_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        """Build an equivariant coordinate frame from neighboring framework residues."""
+        anchor_ca = self._compute_ca_anchors(
+            context_coords,
+            cdr_mask,
+            chain_index,
+            context_atom_mask=context_atom_mask,
+            residue_mask=residue_mask,
+        )
+        if self.diffusion_coordinate_frame == "global":
+            return anchor_ca, None
+
+        frame_atom_indices = {
+            atom_name: ATOM_INDEX_MAP[atom_name]
+            for atom_name in ("N", "CA", "C")
+        }
+        frame_source_mask = torch.ones_like(residue_mask)
+        for atom_index in frame_atom_indices.values():
+            positions = context_coords[:, :, atom_index, :]
+            frame_source_mask &= (
+                (context_atom_mask[:, :, atom_index] > 0.5)
+                & torch.isfinite(positions).all(dim=-1)
+            )
+
+        interpolated_atoms: Dict[str, torch.Tensor] = {}
+        interpolated_masks: List[torch.Tensor] = []
+        for atom_name, atom_index in frame_atom_indices.items():
+            positions = context_coords[:, :, atom_index, :]
+            interpolated, valid = _interpolate_masked_positions(
+                positions=positions,
+                cdr_mask=cdr_mask,
+                chain_index=chain_index,
+                residue_mask=residue_mask,
+                position_mask=frame_source_mask,
+            )
+            interpolated_atoms[atom_name] = interpolated
+            interpolated_masks.append(valid)
+
+        anchor_ca = interpolated_atoms["CA"]
+        x_direction = interpolated_atoms["C"] - anchor_ca
+        n_direction = interpolated_atoms["N"] - anchor_ca
+        cross = torch.cross(x_direction, n_direction, dim=-1)
+        frame_valid = (
+            interpolated_masks[0]
+            & interpolated_masks[1]
+            & interpolated_masks[2]
+            & torch.isfinite(x_direction).all(dim=-1)
+            & torch.isfinite(n_direction).all(dim=-1)
+            & (torch.linalg.vector_norm(x_direction, dim=-1) > 1e-6)
+            & (torch.linalg.vector_norm(cross, dim=-1) > 1e-6)
+        )
+        missing_frame = cdr_mask & residue_mask & ~frame_valid
+        if missing_frame.any():
+            raise ValueError(
+                "Cannot construct framework coordinate frames for all CDR residues"
+            )
+
+        x_axis = F.normalize(x_direction, dim=-1, eps=1e-8)
+        z_axis = F.normalize(cross, dim=-1, eps=1e-8)
+        y_axis = F.normalize(torch.cross(z_axis, x_axis, dim=-1), dim=-1, eps=1e-8)
+        axes = torch.stack((x_axis, y_axis, z_axis), dim=-2)
+        return anchor_ca, axes
+
+    @staticmethod
+    def _coordinates_to_diffusion_frame(
+        coords: torch.Tensor,
+        origins: torch.Tensor,
+        axes: torch.Tensor | None,
+    ) -> torch.Tensor:
+        relative = coords - origins.unsqueeze(-2)
+        if axes is None:
+            return relative
+        return torch.einsum("blac,blkc->blak", relative, axes)
+
+    @staticmethod
+    def _coordinates_from_diffusion_frame(
+        local_coords: torch.Tensor,
+        origins: torch.Tensor,
+        axes: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if axes is None:
+            return local_coords + origins.unsqueeze(-2)
+        return (
+            torch.einsum("blak,blkc->blac", local_coords, axes)
+            + origins.unsqueeze(-2)
+        )
+
+    def _auxiliary_residue_mask(
+        self,
+        timesteps: torch.Tensor,
+        residue_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        alpha_bar = self.diffusion.alpha_bar[timesteps]
+        snr = alpha_bar / (1.0 - alpha_bar).clamp_min(1e-8)
+        return residue_mask & (
+            snr >= self.diffusion.config.auxiliary_min_snr
+        ).unsqueeze(-1)
 
     def _project_loop_coords_to_anchors(
         self,
@@ -1561,15 +1681,19 @@ class StructuralJEPAEngine:
             dtype=torch.long,
         )
 
-        anchor_ca = self._compute_ca_anchors(
+        anchor_ca, diffusion_axes = self._compute_diffusion_frame(
             batch["context_coords"],
+            batch["context_atom_mask"],
             cdr_mask,
             chain_index,
-            context_atom_mask=batch["context_atom_mask"],
-            residue_mask=residue_mask,
+            residue_mask,
         )
         atom_present_4d = (target_atom_mask > 0.5).unsqueeze(-1)
-        local_target_coords = (target_coords - anchor_ca.unsqueeze(-2)) * atom_present_4d
+        local_target_coords = self._coordinates_to_diffusion_frame(
+            target_coords,
+            anchor_ca,
+            diffusion_axes,
+        ) * atom_present_4d
         noise = torch.randn_like(local_target_coords)
         noisy_coords = self.diffusion.q_sample(local_target_coords, timesteps, noise)
         eps_pred, atom_logits, residue_logits = self.diffusion_head(pred_latents, noisy_coords, timesteps)
@@ -1583,8 +1707,21 @@ class StructuralJEPAEngine:
         else:
             diffusion_loss = eps_pred.sum() * 0.0
 
-        x0_local_pred = self.diffusion.predict_x0(noisy_coords, eps_pred, timesteps)
-        x0_pred = x0_local_pred + anchor_ca.unsqueeze(-2)
+        auxiliary_residue_mask = self._auxiliary_residue_mask(timesteps, residue_mask)
+        auxiliary_sample_mask = auxiliary_residue_mask.any(dim=-1)
+        auxiliary_mask_4d = auxiliary_sample_mask[:, None, None, None]
+        auxiliary_eps = torch.where(auxiliary_mask_4d, eps_pred, noise)
+        x0_local_pred = self.diffusion.predict_x0(
+            noisy_coords,
+            auxiliary_eps,
+            timesteps,
+        )
+        x0_pred = self._coordinates_from_diffusion_frame(
+            x0_local_pred,
+            anchor_ca,
+            diffusion_axes,
+        )
+        x0_pred = torch.where(auxiliary_mask_4d, x0_pred, target_coords)
 
         recon_total, atom_loss, coord_loss, residue_loss = atom37_reconstruction_loss(
             pred_atom_logits=atom_logits,
@@ -1594,7 +1731,7 @@ class StructuralJEPAEngine:
             target_coords=target_coords,
             target_residue_type=target_residue_type,
             cdr_mask=cdr_mask,
-            residue_mask=residue_mask,
+            residue_mask=auxiliary_residue_mask,
         )
 
         boundary_loss = cdr_boundary_geometry_loss(
@@ -1602,7 +1739,7 @@ class StructuralJEPAEngine:
             target_coords=target_coords,
             target_atom_mask=target_atom_mask,
             cdr_mask=cdr_mask,
-            residue_mask=residue_mask,
+            residue_mask=auxiliary_residue_mask,
             polymer_edge_mask=polymer_edge_mask,
         )
         backbone_total, bond_loss, angle_loss, torsion_loss = cdr_backbone_geometry_loss(
@@ -1610,7 +1747,7 @@ class StructuralJEPAEngine:
             target_coords=target_coords,
             target_atom_mask=target_atom_mask,
             cdr_mask=cdr_mask,
-            residue_mask=residue_mask,
+            residue_mask=auxiliary_residue_mask,
             polymer_edge_mask=polymer_edge_mask,
         )
         all_atom_geometry_loss = cdr_all_atom_geometry_loss(
@@ -1618,7 +1755,7 @@ class StructuralJEPAEngine:
             target_coords=target_coords,
             target_atom_mask=target_atom_mask,
             cdr_mask=cdr_mask,
-            residue_mask=residue_mask,
+            residue_mask=auxiliary_residue_mask,
         )
 
         return {
@@ -1699,12 +1836,12 @@ class StructuralJEPAEngine:
         )
         pred_latents = self.predictor(context_latents, residue_mask=residue_mask)
 
-        anchor_ca = self._compute_ca_anchors(
+        anchor_ca, diffusion_axes = self._compute_diffusion_frame(
             context_coords,
+            context_atom_mask,
             cdr_mask,
             chain_index,
-            context_atom_mask=context_atom_mask,
-            residue_mask=residue_mask,
+            residue_mask,
         )
         x_t = torch.randn_like(context_coords)
         loop_mask_4d = cdr_mask.unsqueeze(-1).unsqueeze(-1)
@@ -1721,7 +1858,11 @@ class StructuralJEPAEngine:
             # Keep framework residues fixed; only denoise CDR positions.
             x_t = torch.where(loop_mask_4d, x_t, torch.zeros_like(x_t))
 
-        loop_coords = x_t + anchor_ca.unsqueeze(-2)
+        loop_coords = self._coordinates_from_diffusion_frame(
+            x_t,
+            anchor_ca,
+            diffusion_axes,
+        )
         loop_coords = self._project_loop_coords_to_anchors(loop_coords, anchor_ca, cdr_mask)
 
         pred_residue_ids = self._decode_residue_ids(
@@ -1907,6 +2048,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         backbone_loss_weight: float = 1.0,
         use_amp: bool = True,
         spatial_representation: str = "local_frame",
+        diffusion_coordinate_frame: str | None = None,
     ):
         self.ema_decay = ema_decay
         self.diffusion_loss_weight = diffusion_loss_weight
@@ -1916,6 +2058,17 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         self.all_atom_geometry_loss_weight = 0.0
         self.amp_enabled = bool(use_amp and torch.cuda.is_available())
         self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.amp_enabled)
+        if diffusion_coordinate_frame is None:
+            diffusion_coordinate_frame = (
+                "global"
+                if spatial_representation == "legacy_cartesian"
+                else "framework"
+            )
+        if diffusion_coordinate_frame not in {"framework", "global"}:
+            raise ValueError(
+                f"Unsupported diffusion coordinate frame: {diffusion_coordinate_frame}"
+            )
+        self.diffusion_coordinate_frame = diffusion_coordinate_frame
 
         self.backbone_atom_names = BACKBONE_ATOMS
         self.backbone_atom_indices = tuple(ATOM_INDEX_MAP[name] for name in BACKBONE_ATOMS)
@@ -2001,16 +2154,19 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             dtype=torch.long,
         )
 
-        context_coords, _ = self._backbone_only(batch["context_coords"], batch["context_atom_mask"])
-        anchor_ca = self._compute_ca_anchors(
+        anchor_ca, diffusion_axes = self._compute_diffusion_frame(
             batch["context_coords"],
+            batch["context_atom_mask"],
             cdr_mask,
             chain_index,
-            context_atom_mask=batch["context_atom_mask"],
-            residue_mask=residue_mask,
+            residue_mask,
         )
         atom_present_4d = (target_atom_mask > 0.5).unsqueeze(-1)
-        local_target_coords = (target_coords - anchor_ca.unsqueeze(-2)) * atom_present_4d
+        local_target_coords = self._coordinates_to_diffusion_frame(
+            target_coords,
+            anchor_ca,
+            diffusion_axes,
+        ) * atom_present_4d
         noise = torch.randn_like(local_target_coords)
         noisy_coords = self.diffusion.q_sample(local_target_coords, timesteps, noise)
         eps_pred, atom_logits, residue_logits = self.diffusion_head(pred_latents, noisy_coords, timesteps)
@@ -2018,8 +2174,21 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         loop_mask_4d = (cdr_mask.unsqueeze(-1).unsqueeze(-1) & atom_present_4d).expand_as(eps_pred)
         diffusion_loss = F.mse_loss(eps_pred[loop_mask_4d], noise[loop_mask_4d]) if loop_mask_4d.any() else eps_pred.sum() * 0.0
 
-        x0_local_pred = self.diffusion.predict_x0(noisy_coords, eps_pred, timesteps)
-        x0_pred = x0_local_pred + anchor_ca.unsqueeze(-2)
+        auxiliary_residue_mask = self._auxiliary_residue_mask(timesteps, residue_mask)
+        auxiliary_sample_mask = auxiliary_residue_mask.any(dim=-1)
+        auxiliary_mask_4d = auxiliary_sample_mask[:, None, None, None]
+        auxiliary_eps = torch.where(auxiliary_mask_4d, eps_pred, noise)
+        x0_local_pred = self.diffusion.predict_x0(
+            noisy_coords,
+            auxiliary_eps,
+            timesteps,
+        )
+        x0_pred = self._coordinates_from_diffusion_frame(
+            x0_local_pred,
+            anchor_ca,
+            diffusion_axes,
+        )
+        x0_pred = torch.where(auxiliary_mask_4d, x0_pred, target_coords)
 
         recon_total, atom_loss, coord_loss, residue_loss = atom37_reconstruction_loss(
             pred_atom_logits=atom_logits,
@@ -2029,7 +2198,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             target_coords=target_coords,
             target_residue_type=target_residue_type,
             cdr_mask=cdr_mask,
-            residue_mask=residue_mask,
+            residue_mask=auxiliary_residue_mask,
         )
 
         boundary_loss = cdr_boundary_geometry_loss(
@@ -2037,7 +2206,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             target_coords=target_coords,
             target_atom_mask=target_atom_mask,
             cdr_mask=cdr_mask,
-            residue_mask=residue_mask,
+            residue_mask=auxiliary_residue_mask,
             polymer_edge_mask=polymer_edge_mask,
             atom_indices=self.backbone_atom_index_map,
         )
@@ -2046,7 +2215,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             target_coords=target_coords,
             target_atom_mask=target_atom_mask,
             cdr_mask=cdr_mask,
-            residue_mask=residue_mask,
+            residue_mask=auxiliary_residue_mask,
             polymer_edge_mask=polymer_edge_mask,
             atom_indices=self.backbone_atom_index_map,
         )
@@ -2175,12 +2344,12 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         )
         pred_latents = self.predictor(context_latents, residue_mask=residue_mask)
 
-        anchor_ca = self._compute_ca_anchors(
+        anchor_ca, diffusion_axes = self._compute_diffusion_frame(
             context_coords_37,
+            context_atom_mask_37,
             cdr_mask,
             chain_index,
-            context_atom_mask=context_atom_mask_37,
-            residue_mask=residue_mask,
+            residue_mask,
         )
         x_t = torch.randn_like(context_coords)
         loop_mask_4d = cdr_mask.unsqueeze(-1).unsqueeze(-1)
@@ -2194,7 +2363,11 @@ class BackboneLoopEngine(StructuralJEPAEngine):
 
             x_t = torch.where(loop_mask_4d, x_t, torch.zeros_like(x_t))
 
-        backbone_coords = x_t + anchor_ca.unsqueeze(-2)
+        backbone_coords = self._coordinates_from_diffusion_frame(
+            x_t,
+            anchor_ca,
+            diffusion_axes,
+        )
         pred_residue_ids = self._decode_residue_ids(
             residue_logits=residue_logits,
             cdr_mask=cdr_mask,

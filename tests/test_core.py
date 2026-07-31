@@ -7,6 +7,7 @@ from unittest import mock
 import torch
 
 from scripts.convert.atom37_torch import load_pdb_as_tensor
+from scripts.evaluate.structure_metrics import cdr_structure_metrics
 from scripts.prepare.sequence import parse_resnum, residue_id_in_range
 from scripts.train.jepa import (
     DiffusionConfig,
@@ -150,6 +151,114 @@ class ModelGeometryTests(unittest.TestCase):
         torch.testing.assert_close(anchors[0, 1], torch.tensor([1.0, 0.0, 0.0]))
         torch.testing.assert_close(anchors[0, 4], torch.tensor([11.0, 0.0, 0.0]))
 
+    def test_framework_diffusion_coordinates_are_equivariant(self):
+        engine = StructuralJEPAEngine(
+            embed_dim=8,
+            diffusion_config={"num_steps": 100, "schedule": "cosine"},
+            diffusion_coordinate_frame="framework",
+        )
+        context = torch.zeros((1, 4, 37, 3))
+        atom_mask = torch.zeros((1, 4, 37))
+        for residue, origin in (
+            (0, torch.tensor([0.0, 0.0, 0.0])),
+            (3, torch.tensor([9.0, 3.0, 1.0])),
+        ):
+            context[0, residue, 0] = origin + torch.tensor([-0.5, -1.0, 0.2])
+            context[0, residue, 1] = origin
+            context[0, residue, 2] = origin + torch.tensor([1.5, 0.2, 0.1])
+            atom_mask[0, residue, :3] = 1.0
+
+        cdr_mask = torch.tensor([[False, True, True, False]])
+        residue_mask = torch.ones((1, 4), dtype=torch.bool)
+        chain_index = torch.zeros((1, 4), dtype=torch.long)
+        origins, axes = engine._compute_diffusion_frame(
+            context,
+            atom_mask,
+            cdr_mask,
+            chain_index,
+            residue_mask,
+        )
+        torch.manual_seed(17)
+        local_coords = torch.randn((1, 4, 37, 3))
+        world_coords = engine._coordinates_from_diffusion_frame(
+            local_coords,
+            origins,
+            axes,
+        )
+
+        angle = 0.8
+        rotation = torch.tensor(
+            [
+                [math.cos(angle), -math.sin(angle), 0.0],
+                [math.sin(angle), math.cos(angle), 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=torch.float32,
+        )
+        translation = torch.tensor([7.0, -4.0, 2.5])
+        transformed_context = context @ rotation.T + translation
+        transformed_origins, transformed_axes = engine._compute_diffusion_frame(
+            transformed_context,
+            atom_mask,
+            cdr_mask,
+            chain_index,
+            residue_mask,
+        )
+        transformed_world = engine._coordinates_from_diffusion_frame(
+            local_coords,
+            transformed_origins,
+            transformed_axes,
+        )
+        expected_world = world_coords @ rotation.T + translation
+        torch.testing.assert_close(
+            transformed_world[:, 1:3],
+            expected_world[:, 1:3],
+            atol=2e-5,
+            rtol=2e-5,
+        )
+
+        round_trip = engine._coordinates_to_diffusion_frame(
+            world_coords,
+            origins,
+            axes,
+        )
+        torch.testing.assert_close(round_trip, local_coords, atol=2e-5, rtol=2e-5)
+
+        auxiliary_mask = engine._auxiliary_residue_mask(
+            torch.tensor([0, 99]),
+            torch.ones((2, 1), dtype=torch.bool),
+        )
+        self.assertEqual(auxiliary_mask[:, 0].tolist(), [True, False])
+
+        target_atom_mask = atom_mask.clone()
+        target_atom_mask[:, 1:3, :3] = 1.0
+        batch = {
+            "target_coords": world_coords,
+            "target_atom_mask": target_atom_mask,
+            "target_residue_type": torch.zeros((1, 4), dtype=torch.long),
+            "context_coords": context,
+            "context_atom_mask": atom_mask,
+            "cdr_mask": cdr_mask,
+            "residue_mask": residue_mask,
+            "chain_index": chain_index,
+        }
+        with mock.patch(
+            "scripts.train.jepa.torch.randint",
+            return_value=torch.tensor([99]),
+        ):
+            losses = engine._diffusion_training_pass(
+                batch,
+                torch.randn((1, 4, 8)),
+            )
+        self.assertTrue(torch.isfinite(losses["diffusion_loss"]))
+        for name in (
+            "recon_total",
+            "boundary_loss",
+            "backbone_loss",
+            "all_atom_geometry_loss",
+        ):
+            self.assertEqual(losses[name].detach().item(), 0.0)
+
     def test_backbone_geometry_supports_atom37_and_backbone_views(self):
         coords = torch.zeros((1, 2, 37, 3))
         coords[0, 0, 0] = torch.tensor([0.0, 0.0, 0.0])
@@ -214,6 +323,117 @@ class ProvenanceTests(unittest.TestCase):
         checkpoint["data_provenance"]["benchmark_identity_threshold"] = float("nan")
         with self.assertRaises(ValueError):
             assert_checkpoint_is_leakage_safe(checkpoint, [sample])
+
+        benchmark = StructuralSample("bench__HC__A", "bench", "A" * 100, "C" * 100)
+        near_duplicate = StructuralSample(
+            "train__HC__A",
+            "train",
+            ("A" * 99) + "G",
+            "T" * 100,
+        )
+        checkpoint["data_provenance"] = {
+            "benchmark_identity_threshold": 1.0,
+            "training_samples": [
+                {
+                    "sample_key": near_duplicate.sample_key,
+                    "pdb_id": near_duplicate.pdb_id,
+                    "h_chain_seq": near_duplicate.h_chain_seq,
+                    "l_chain_seq": near_duplicate.l_chain_seq,
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            assert_checkpoint_is_leakage_safe(checkpoint, [benchmark])
+
+
+class StructuralMetricTests(unittest.TestCase):
+    @staticmethod
+    def _atom_line(serial, atom, residue, chain, residue_number, coordinate):
+        x, y, z = coordinate
+        return (
+            f"ATOM  {serial:5d} {atom:>4s} {residue:>3s} {chain}"
+            f"{residue_number:4d}    {x:8.3f}{y:8.3f}{z:8.3f}"
+            f"{1.0:6.2f}{0.0:6.2f}          {atom[0]:>2s}\n"
+        )
+
+    def test_all_atom_rmsd_requires_identity_and_atom_coverage(self):
+        reference_lines = []
+        generated_lines = []
+        serial = 1
+        origins = {
+            1: (0.0, 0.0, 0.0),
+            2: (3.0, 0.0, 0.0),
+            3: (6.0, 1.0, 0.0),
+            4: (9.0, 0.0, 1.0),
+        }
+        backbone_offsets = {
+            "N": (-1.0, 0.0, 0.0),
+            "CA": (0.0, 0.0, 0.0),
+            "C": (1.3, 0.0, 0.0),
+            "O": (2.0, 0.0, 0.0),
+        }
+        for residue_number, origin in origins.items():
+            reference_residue = "LEU" if residue_number == 2 else "ALA"
+            generated_residue = "GLY" if residue_number == 2 else "ALA"
+            for atom, offset in backbone_offsets.items():
+                coordinate = tuple(a + b for a, b in zip(origin, offset))
+                reference_lines.append(
+                    self._atom_line(
+                        serial,
+                        atom,
+                        reference_residue,
+                        "H",
+                        residue_number,
+                        coordinate,
+                    )
+                )
+                generated_lines.append(
+                    self._atom_line(
+                        serial,
+                        atom,
+                        generated_residue,
+                        "H",
+                        residue_number,
+                        coordinate,
+                    )
+                )
+                serial += 1
+            if residue_number == 2:
+                for atom, offset in {
+                    "CB": (0.0, 1.0, 0.0),
+                    "CG": (0.0, 2.0, 0.0),
+                    "CD1": (1.0, 3.0, 0.0),
+                    "CD2": (-1.0, 3.0, 0.0),
+                }.items():
+                    coordinate = tuple(a + b for a, b in zip(origin, offset))
+                    reference_lines.append(
+                        self._atom_line(
+                            serial,
+                            atom,
+                            reference_residue,
+                            "H",
+                            residue_number,
+                            coordinate,
+                        )
+                    )
+                    serial += 1
+
+        reference_pdb = "".join(reference_lines) + "END\n"
+        generated_pdb = "".join(generated_lines) + "END\n"
+        with TemporaryDirectory() as directory:
+            reference_path = Path(directory) / "reference.pdb"
+            reference_path.write_text(reference_pdb)
+            metrics = cdr_structure_metrics(
+                reference_path,
+                generated_pdb,
+                h_chain="H",
+                l_chain="L",
+                cdr_bounds={"h": [(2, 2)], "l": []},
+            )
+
+        self.assertTrue(math.isnan(metrics["cdr_all_atom_rmsd"]))
+        self.assertEqual(metrics["cdr_all_atom_coverage"], 0.5)
+        self.assertEqual(metrics["cdr_identity_match_fraction"], 0.0)
 
 
 class IOTests(unittest.TestCase):

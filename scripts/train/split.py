@@ -281,14 +281,30 @@ def leakage_safe_split(
 def assert_checkpoint_is_leakage_safe(
     checkpoint: Mapping[str, Any],
     benchmark_samples: Iterable[StructuralSample],
+    *,
+    benchmark_identity_threshold: float = 0.95,
 ) -> None:
+    if (
+        not math.isfinite(benchmark_identity_threshold)
+        or not 0.0 < benchmark_identity_threshold <= 1.0
+    ):
+        raise ValueError("benchmark_identity_threshold must be in (0, 1]")
+
     provenance = checkpoint.get("data_provenance")
     if not isinstance(provenance, Mapping):
         raise ValueError("Checkpoint does not contain data_provenance")
 
-    threshold = float(provenance.get("benchmark_identity_threshold", 0.95))
-    if not math.isfinite(threshold) or not 0.0 < threshold <= 1.0:
+    recorded_threshold = float(
+        provenance.get("benchmark_identity_threshold", benchmark_identity_threshold)
+    )
+    if not math.isfinite(recorded_threshold) or not 0.0 < recorded_threshold <= 1.0:
         raise ValueError("Checkpoint data_provenance has an invalid identity threshold")
+    if recorded_threshold > benchmark_identity_threshold:
+        raise ValueError(
+            "Checkpoint provenance used a looser benchmark identity threshold "
+            f"({recorded_threshold:.3f}) than the required policy "
+            f"({benchmark_identity_threshold:.3f})"
+        )
     training_samples = [
         StructuralSample(**sample)
         for sample in provenance.get("training_samples", [])
@@ -299,9 +315,12 @@ def assert_checkpoint_is_leakage_safe(
     for benchmark in benchmark_samples:
         for training in training_samples:
             identity = antibody_identity(benchmark, training)
-            if benchmark.pdb_id == training.pdb_id or identity >= threshold:
+            if (
+                benchmark.pdb_id == training.pdb_id
+                or identity >= benchmark_identity_threshold
+            ):
                 raise ValueError(
                     f"Benchmark {benchmark.pdb_id} overlaps training sample "
                     f"{training.sample_key} (maximum chain identity={identity:.3f}, "
-                    f"threshold={threshold:.3f})"
+                    f"threshold={benchmark_identity_threshold:.3f})"
                 )

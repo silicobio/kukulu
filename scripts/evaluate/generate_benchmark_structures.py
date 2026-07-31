@@ -29,7 +29,8 @@ GENERATED_HEADER = [
     "pdb_id", "generated_id", "h_chain_seq", "l_chain_seq",
     "score", "vdw", "elec", "desolv", "bsa", "total",
     "framework_ca_rmsd", "cdr_ca_rmsd", "cdr_backbone_rmsd",
-    "cdr_all_atom_rmsd", "cdr_peptide_bond_rmse", "cdr_clash_count",
+    "cdr_all_atom_rmsd", "cdr_all_atom_coverage",
+    "cdr_identity_match_fraction", "cdr_peptide_bond_rmse", "cdr_clash_count",
 ]
 
 
@@ -180,6 +181,8 @@ def run(
                 structure_scores.get("cdr_ca_rmsd"),
                 structure_scores.get("cdr_backbone_rmsd"),
                 structure_scores.get("cdr_all_atom_rmsd"),
+                structure_scores.get("cdr_all_atom_coverage"),
+                structure_scores.get("cdr_identity_match_fraction"),
                 structure_scores.get("cdr_peptide_bond_rmse"),
                 structure_scores.get("cdr_clash_count"),
             ]

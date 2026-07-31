@@ -73,6 +73,7 @@ def _load_engine_cached(
     legacy_encoder = inferred_input_width in {12, 111}
     if legacy_encoder:
         model_config.setdefault("spatial_representation", "legacy_cartesian")
+        model_config.setdefault("diffusion_coordinate_frame", "global")
         if full_atom_encoder:
             legacy_diffusion = {
                 "num_steps": 200,

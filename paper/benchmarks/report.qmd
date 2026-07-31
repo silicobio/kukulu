@@ -149,8 +149,8 @@ predictive architecture (JEPA) paired with a diffusion head:
 
 - **Context encoding**: a structure-aware JEPA context/target/predictor encoder trained on
   antibody-antigen Fv complexes
-- **CDR generation**: a diffusion head denoises masked CDR loop coordinates and residue
-  identities with a cosine schedule conditioned on the predicted latent
+- **CDR generation**: a diffusion head denoises masked CDR loop coordinates in
+  framework-derived local frames with a cosine schedule conditioned on the predicted latent
 - **Structural validation**: benchmark-holdout provenance is checked before framework-aligned
   CDR RMSD, peptide geometry, clash, and HADDOCK metrics are reported
 - **Relaxation**: generated sidechains are relaxed with an AMBER force field (OpenMM)

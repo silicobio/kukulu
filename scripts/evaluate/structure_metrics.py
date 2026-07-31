@@ -55,6 +55,18 @@ def _atom_map(ppdb: PandasPdb) -> dict[AtomKey, np.ndarray]:
     return atoms
 
 
+def _residue_name_map(ppdb: PandasPdb) -> dict[ResidueKey, str]:
+    names: dict[ResidueKey, str] = {}
+    for row in ppdb.df["ATOM"].itertuples(index=False):
+        key = (
+            str(row.chain_id).strip(),
+            int(row.residue_number),
+            normalize_insertion_code(row.insertion),
+        )
+        names.setdefault(key, str(row.residue_name).strip().upper())
+    return names
+
+
 def _is_cdr(
     residue: ResidueKey,
     h_chain: str,
@@ -116,8 +128,12 @@ def cdr_structure_metrics(
     cdr_bounds: Mapping[str, list[tuple[Any, Any]]],
 ) -> dict[str, float | int]:
     """Calculate aligned CDR RMSDs and generated-structure geometry checks."""
-    reference = _atom_map(_read_pdb(reference_pdb_path))
-    generated = _atom_map(_read_pdb(generated_pdb, is_content=True))
+    reference_ppdb = _read_pdb(reference_pdb_path)
+    generated_ppdb = _read_pdb(generated_pdb, is_content=True)
+    reference = _atom_map(reference_ppdb)
+    generated = _atom_map(generated_ppdb)
+    reference_residue_names = _residue_name_map(reference_ppdb)
+    generated_residue_names = _residue_name_map(generated_ppdb)
     shared_keys = set(reference).intersection(generated)
 
     framework_ca_keys = sorted(
@@ -136,15 +152,43 @@ def cdr_structure_metrics(
     framework_generated = np.stack([generated[key] for key in framework_ca_keys])
     rotation, translation = _fit_transform(framework_generated, framework_reference)
 
-    cdr_keys = [
+    common_cdr_keys = [
         key
         for key in shared_keys
         if _is_cdr(key[:3], h_chain, l_chain, cdr_bounds)
     ]
-    ca_keys = [key for key in cdr_keys if key[3] == "CA"]
+    ca_keys = [key for key in common_cdr_keys if key[3] == "CA"]
     backbone_keys = [
-        key for key in cdr_keys if key[3] in {"N", "CA", "C", "O"}
+        key for key in common_cdr_keys if key[3] in {"N", "CA", "C", "O"}
     ]
+    reference_cdr_keys = {
+        key
+        for key in reference
+        if _is_cdr(key[:3], h_chain, l_chain, cdr_bounds)
+    }
+    reference_cdr_residues = {
+        key[:3]
+        for key in reference_cdr_keys
+    }
+    all_atom_coverage = (
+        len(reference_cdr_keys.intersection(generated)) / len(reference_cdr_keys)
+        if reference_cdr_keys
+        else float("nan")
+    )
+    identity_match_fraction = (
+        sum(
+            generated_residue_names.get(residue)
+            == reference_residue_names.get(residue)
+            for residue in reference_cdr_residues
+        )
+        / len(reference_cdr_residues)
+        if reference_cdr_residues
+        else float("nan")
+    )
+    all_atom_comparable = (
+        all_atom_coverage == 1.0
+        and identity_match_fraction == 1.0
+    )
 
     framework_ca_rmsd = _rmsd(
         reference,
@@ -164,7 +208,7 @@ def cdr_structure_metrics(
     cdr_all_atom_rmsd = _rmsd(
         reference,
         generated,
-        cdr_keys,
+        sorted(reference_cdr_keys) if all_atom_comparable else [],
         rotation,
         translation,
     )
@@ -224,6 +268,8 @@ def cdr_structure_metrics(
         "cdr_ca_rmsd": cdr_ca_rmsd,
         "cdr_backbone_rmsd": cdr_backbone_rmsd,
         "cdr_all_atom_rmsd": cdr_all_atom_rmsd,
+        "cdr_all_atom_coverage": all_atom_coverage,
+        "cdr_identity_match_fraction": identity_match_fraction,
         "cdr_peptide_bond_rmse": peptide_bond_rmse,
         "cdr_clash_count": clash_count,
     }
