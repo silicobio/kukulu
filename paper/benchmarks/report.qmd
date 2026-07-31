@@ -100,12 +100,21 @@ vdw_fig = make_box("vdw", "Van der Waals Energy")
 elec_fig = make_box("elec", "Electrostatic Energy")
 desolv_fig = make_box("desolv", "Desolvation Energy")
 bsa_fig = make_box("bsa", "Buried Surface Area")
+structural_figs = [
+    make_box(metric, label)
+    for metric, label in [
+        ("cdr_ca_rmsd", "CDR CA RMSD (Å)"),
+        ("cdr_backbone_rmsd", "CDR Backbone RMSD (Å)"),
+        ("cdr_peptide_bond_rmse", "CDR Peptide Bond RMSE (Å)"),
+    ]
+    if metric in df.columns
+]
 ```
 
 ```{python}
 #| label: show-graphs
 #| title: Score Distribution by Target
-#| layout-nrow: 2
+#| layout-nrow: 3
 #| layout-ncol: 3
 score_fig.show()
 total_fig.show()
@@ -113,6 +122,8 @@ vdw_fig.show()
 elec_fig.show()
 desolv_fig.show()
 bsa_fig.show()
+for fig in structural_figs:
+    fig.show()
 ```
 
 # Data
@@ -139,7 +150,9 @@ predictive architecture (JEPA) paired with a diffusion head:
 - **Context encoding**: a structure-aware JEPA context/target/predictor encoder trained on
   antibody-antigen Fv complexes
 - **CDR generation**: a diffusion head denoises masked CDR loop coordinates and residue
-  identities conditioned on the predicted latent
+  identities with a cosine schedule conditioned on the predicted latent
+- **Structural validation**: benchmark-holdout provenance is checked before framework-aligned
+  CDR RMSD, peptide geometry, clash, and HADDOCK metrics are reported
 - **Relaxation**: generated sidechains are relaxed with an AMBER force field (OpenMM)
 - **Scoring**: each generated complex is evaluated with HADDOCK3's `haddock3-score`, yielding the
   `vdw`, `elec`, `desolv`, `bsa`, and weighted `score` terms shown in this dashboard

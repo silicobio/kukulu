@@ -370,7 +370,12 @@ def load_pdb_as_tensor(pdb_path: str) -> Tuple[torch.Tensor, torch.Tensor, List[
     """
     path = Path(pdb_path).expanduser().resolve()
     stat = path.stat()
-    return _load_pdb_as_tensor_cached(str(path), stat.st_mtime_ns, stat.st_size)
+    coords, mask, residue_info = _load_pdb_as_tensor_cached(
+        str(path),
+        stat.st_mtime_ns,
+        stat.st_size,
+    )
+    return coords.clone(), mask.clone(), [dict(residue) for residue in residue_info]
 
 
 # =============================================================================

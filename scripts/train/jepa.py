@@ -383,7 +383,11 @@ def _interpolate_masked_positions(
     anchors = torch.where(
         (has_left & has_right).unsqueeze(-1),
         interpolated,
-        torch.where(has_left.unsqueeze(-1), left_pos, right_pos),
+        torch.where(
+            has_left.unsqueeze(-1),
+            left_pos,
+            torch.where(has_right.unsqueeze(-1), right_pos, torch.zeros_like(positions)),
+        ),
     )
     anchor_mask = residue_mask & (has_left | has_right)
     output = torch.where(cdr_mask.unsqueeze(-1), anchors, positions)
@@ -519,7 +523,11 @@ class RigidResidueEncoder(nn.Module):
                 ),
                 dim=-1,
             )
-            local_coords = (local_coords / 10.0) * atom_mask.unsqueeze(-1)
+            local_coords = (
+                (local_coords / 10.0)
+                * atom_mask.unsqueeze(-1)
+                * frame_valid.unsqueeze(-1).unsqueeze(-1)
+            )
             features = torch.cat(
                 (local_coords, atom_mask.unsqueeze(-1).to(coords.dtype)),
                 dim=-1,
@@ -781,7 +789,7 @@ def atom37_reconstruction_loss(
     target_residue_type: torch.Tensor,
     cdr_mask: torch.Tensor,
     residue_mask: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     token_mask = cdr_mask & residue_mask
     if token_mask.sum() == 0:
         zero = pred_coords.sum() * 0.0

@@ -124,7 +124,8 @@ def cdr_structure_metrics(
         (
             key
             for key in shared_keys
-            if key[3] == "CA"
+            if key[0] in {h_chain, l_chain}
+            and key[3] == "CA"
             and not _is_cdr(key[:3], h_chain, l_chain, cdr_bounds)
         ),
         key=lambda key: (key[0], *residue_id_sort_key(key[1:3])),

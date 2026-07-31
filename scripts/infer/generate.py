@@ -45,10 +45,10 @@ from scripts.evaluate.haddock import haddock3_score
 
 def load_checkpoint(path: str | Path, map_location):
     """Load tensor-only checkpoints without permitting arbitrary pickle globals."""
-    try:
-        return torch.load(str(path), map_location=map_location, weights_only=True)
-    except TypeError:  # pragma: no cover - compatibility with older PyTorch
-        return torch.load(str(path), map_location=map_location)
+    version = tuple(int(part) for part in torch.__version__.split("+", 1)[0].split(".")[:2])
+    if version < (2, 6):
+        raise RuntimeError("PyTorch 2.6 or newer is required for safe checkpoint loading")
+    return torch.load(str(path), map_location=map_location, weights_only=True)
 
 
 @lru_cache(maxsize=4)

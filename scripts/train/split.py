@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -120,30 +121,50 @@ def load_benchmark_references(path: str | Path) -> list[StructuralSample]:
     return references
 
 
+def _levenshtein_distance(first: str, second: str) -> int:
+    """Calculate edit distance with Myers' bit-vector algorithm."""
+    if len(first) > len(second):
+        first, second = second, first
+    pattern_length = len(first)
+    if pattern_length == 0:
+        return len(second)
+
+    equality_masks: dict[str, int] = {}
+    for index, character in enumerate(first):
+        equality_masks[character] = equality_masks.get(character, 0) | (1 << index)
+
+    bit_mask = (1 << pattern_length) - 1
+    high_bit = 1 << (pattern_length - 1)
+    positive = bit_mask
+    negative = 0
+    distance = pattern_length
+
+    for character in second:
+        equal = equality_masks.get(character, 0)
+        combined = equal | negative
+        horizontal = (((equal & positive) + positive) ^ positive) | equal
+        positive_horizontal = negative | ~(horizontal | positive)
+        negative_horizontal = positive & horizontal
+        if positive_horizontal & high_bit:
+            distance += 1
+        elif negative_horizontal & high_bit:
+            distance -= 1
+        positive_horizontal = ((positive_horizontal << 1) | 1) & bit_mask
+        negative_horizontal = (negative_horizontal << 1) & bit_mask
+        positive = (negative_horizontal | ~(combined | positive_horizontal)) & bit_mask
+        negative = positive_horizontal & combined
+
+    return distance
+
+
 def sequence_identity(first: str, second: str) -> float:
     """Return conservative global identity based on normalized edit distance."""
     first = first.strip().upper()
     second = second.strip().upper()
     if not first or not second:
         return 0.0
-    if len(first) == len(second):
-        return sum(a == b for a, b in zip(first, second)) / len(first)
-
-    if len(first) < len(second):
-        first, second = second, first
-    previous = list(range(len(second) + 1))
-    for row_index, first_aa in enumerate(first, start=1):
-        current = [row_index]
-        for column_index, second_aa in enumerate(second, start=1):
-            current.append(
-                min(
-                    current[-1] + 1,
-                    previous[column_index] + 1,
-                    previous[column_index - 1] + (first_aa != second_aa),
-                )
-            )
-        previous = current
-    return 1.0 - previous[-1] / max(len(first), len(second))
+    distance = _levenshtein_distance(first, second)
+    return 1.0 - distance / max(len(first), len(second))
 
 
 def antibody_identity(first: StructuralSample, second: StructuralSample) -> float:
@@ -266,6 +287,8 @@ def assert_checkpoint_is_leakage_safe(
         raise ValueError("Checkpoint does not contain data_provenance")
 
     threshold = float(provenance.get("benchmark_identity_threshold", 0.95))
+    if not math.isfinite(threshold) or not 0.0 < threshold <= 1.0:
+        raise ValueError("Checkpoint data_provenance has an invalid identity threshold")
     training_samples = [
         StructuralSample(**sample)
         for sample in provenance.get("training_samples", [])

@@ -100,11 +100,8 @@ def run(
         benchmark_samples.append(references[pdb_id])
 
     checkpoint = load_checkpoint(checkpoint_path, map_location="cpu")
-    if allow_unverified_checkpoint:
-        try:
-            assert_checkpoint_is_leakage_safe(checkpoint, benchmark_samples)
-        except ValueError as exc:
-            logging.warning("Benchmark provenance check bypassed: %s", exc)
+    if checkpoint.get("data_provenance") is None and allow_unverified_checkpoint:
+        logging.warning("Benchmark provenance check bypassed for a legacy checkpoint")
     else:
         assert_checkpoint_is_leakage_safe(checkpoint, benchmark_samples)
 

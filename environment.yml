@@ -5,7 +5,9 @@ channels:
   - defaults
 dependencies:
   - python=3.11
+  - pytorch>=2.6
   - pandas
+  - openpyxl>=3.1
   - biopython
   - hmmer=3.3.2
   - pdbfixer
