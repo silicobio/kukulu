@@ -1,0 +1,17 @@
+{
+  "sample_results": {
+    "sample_0": {
+      "structure_confidence": 0.8608922958374023,
+      "ptm": 0.8071498274803162,
+      "iptm": 0.7567052841186523,
+      "ligand_iptm": 0,
+      "protein_iptm": 0.7567052841186523,
+      "complex_plddt": 0.8869390487670898,
+      "complex_iplddt": 0.8534374237060547,
+      "complex_pde": 0.5179764032363892,
+      "complex_ipde": 2.4405641555786133,
+      "chains_ptm": {},
+      "pair_chains_iptm": {}
+    }
+  }
+}
