@@ -115,7 +115,7 @@ p_tot <- gen_df %>%
   ylim(-1400, 100) + 
   theme_linedraw() + 
   theme(legend.position = "none") +
-  labs(y = "Total Score", x = "PDB ID")
+  labs(y = "Total Energy", x = "PDB ID")
 
 
 grid.arrange(
@@ -138,6 +138,42 @@ comparison_df <- gen_df %>%
     bsa_better_than_ref = bsa > bsa_ref,
     total_better_than_ref = total < total_ref 
   )
+
+
+overall_summary_df <- comparison_df %>%
+  summarise(
+      score_min = min(score),
+      score_mean = mean(score),
+      score_sd = sd(score),
+      score_pct_better_than_ref = mean(score_better_than_ref),
+      
+      vdw_min = min(vdw),
+      vdw_mean = mean(vdw),
+      vdw_sd = sd(vdw),
+      vdw_pct_better_than_ref = mean(vdw_better_than_ref),
+      
+      elec_min = min(elec),
+      elec_mean = mean(elec),
+      elec_sd = sd(elec),
+      elec_pct_better_than_ref = mean(elec_better_than_ref),
+      
+      
+      desolv_min = min(desolv),
+      desolv_mean = mean(desolv),
+      desolv_sd = sd(desolv),
+      desolv_pct_better_than_ref = mean(desolv_better_than_ref),
+      
+      
+      bsa_max = max(bsa),
+      bsa_mean = mean(bsa),
+      bsa_sd = sd(bsa),
+      bsa_pct_better_than_ref = mean(bsa_better_than_ref),
+      
+      total_min = min(total),
+      total_mean = mean(total),
+      total_sd = sd(total),
+      total_pct_better_than_ref = mean(total_better_than_ref)
+  ) %>% t()
 
 ## Make a summary table of the reference and generated scores for each PDB ID
 summary_df <- comparison_df %>%
