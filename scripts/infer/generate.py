@@ -54,6 +54,17 @@ def _load_engine(checkpoint_path: str | Path, device: torch.device):
     return engine
 
 
+_ENGINE_CACHE: Dict[Tuple[str, str], Any] = {}
+
+
+def _get_cached_engine(checkpoint_path: str | Path, device: torch.device):
+    """Reuse a loaded engine within this process instead of hitting disk every call."""
+    key = (str(checkpoint_path), str(device))
+    if key not in _ENGINE_CACHE:
+        _ENGINE_CACHE[key] = _load_engine(checkpoint_path=checkpoint_path, device=device)
+    return _ENGINE_CACHE[key]
+
+
 def _ppdb_to_tensors(ppdb: PandasPdb) -> Tuple[torch.Tensor, torch.Tensor, List[Dict[str, Any]]]:
     """Convert a PandasPdb ATOM table to atom37 tensors in residue order."""
     atom_df = ppdb.df["ATOM"]
@@ -254,7 +265,7 @@ def generate(
     }
 
     try:
-        engine = _load_engine(checkpoint_path=checkpoint_path, device=resolved_device)
+        engine = _get_cached_engine(checkpoint_path=checkpoint_path, device=resolved_device)
 
         fixed_pdb_buffer = fix_structure(pdb_path, [h_chain, l_chain] + antigen_chains.split("|"))
         fixed_pdb_buffer.seek(0)
