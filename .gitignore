@@ -221,3 +221,6 @@ paper/benchmarks/*.quarto_ipynb
 
 # Model checkpoints
 .model/
+
+# R
+.Rhistory
