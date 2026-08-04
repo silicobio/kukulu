@@ -5,6 +5,8 @@
 <h3 align="right">Silico Biosciences</h3>
 
 
+[![Preprint](https://img.shields.io/badge/bioRxiv-10.64898/2026.08.03.742168-bb2635?style=for-the-badge&logo=read.cv)](https://www.biorxiv.org/content/10.64898/2026.08.03.742168)
+
 ## Usage
 <!-- 
 ```sh
@@ -63,4 +65,25 @@ new benchmark data:
 ```sh
 cd paper/benchmarks
 QUARTO_PYTHON=../../.venv/bin/python quarto render report.qmd
+```
+
+
+## Citing Us
+
+If you use the Kukulu model, the prepared/masked structural data, or build upon our work, we'd love for you to cite us.
+
+ - Rabinowitz, S., Nigam, P., Santolla, N., & Ford, C. T. (2026). *Kukulu: Diffusion-Based Reconstruction of Antibody CDR Loops using a Structure-Aware Joint Embedding Predictive Architecture* [Preprint]. bioRxiv. doi: 10.64898/2026.08.03.742168
+
+```bibtex
+@article {Rabinowitz2026.08.03.742168,
+	author = {Rabinowitz, Seth and Nigam, Prbhuv and Santolla, Nicholas and Ford, Colby T.},
+	title = {{Kukulu: Diffusion-Based Reconstruction of Antibody CDR Loops using a Structure-Aware Joint Embedding Predictive Architecture}},
+	elocation-id = {2026.08.03.742168},
+	year = {2026},
+	doi = {10.64898/2026.08.03.742168},
+	publisher = {Cold Spring Harbor Laboratory},
+	URL = {https://www.biorxiv.org/content/early/2026/08/04/2026.08.03.742168},
+	eprint = {https://www.biorxiv.org/content/early/2026/08/04/2026.08.03.742168.full.pdf},
+	journal = {bioRxiv}
+}
 ```
