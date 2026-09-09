@@ -75,6 +75,31 @@ def _normalize_residue_name(name: str) -> str:
     return normalized if normalized in AA_TO_INDEX else "UNK"
 
 
+def _deduplicate_residue_entries(
+    coords: torch.Tensor,
+    atom_mask: torch.Tensor,
+    residue_info: List[Dict[str, Any]],
+) -> Tuple[torch.Tensor, torch.Tensor, List[Dict[str, Any]]]:
+    """Drop duplicate residue identifiers while preserving first occurrence order."""
+    seen: set[Tuple[str, int, str]] = set()
+    keep_indices: List[int] = []
+    for idx, meta in enumerate(residue_info):
+        key = _residue_key(meta)
+        if key in seen:
+            continue
+        seen.add(key)
+        keep_indices.append(idx)
+
+    if len(keep_indices) == len(residue_info):
+        return coords, atom_mask, residue_info
+
+    index_tensor = torch.tensor(keep_indices, dtype=torch.long, device=coords.device)
+    dedup_coords = coords.index_select(0, index_tensor)
+    dedup_atom_mask = atom_mask.index_select(0, index_tensor)
+    dedup_info = [residue_info[i] for i in keep_indices]
+    return dedup_coords, dedup_atom_mask, dedup_info
+
+
 def _select_atom_subset(coords: torch.Tensor, atom_mask: torch.Tensor, atom_names: Tuple[str, ...]) -> Tuple[torch.Tensor, torch.Tensor]:
     indices = torch.tensor([ATOM_INDEX_MAP[name] for name in atom_names], device=coords.device, dtype=torch.long)
     return coords.index_select(2, indices), atom_mask.index_select(2, indices)
@@ -104,7 +129,14 @@ def align_prepped_and_masked(
     masked_atom_mask: torch.Tensor,
     masked_info: List[Dict[str, Any]],
     expected_cdr_keys: set[Tuple[str, int, str]] | None = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[Dict[str, Any]]]:
+    return_alignment_stats: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[Dict[str, Any]]] | Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    List[Dict[str, Any]],
+    Dict[str, int],
+]:
     """
     Align masked residues to prepped residue order.
 
@@ -114,12 +146,18 @@ def align_prepped_and_masked(
         cdr_mask: [L] True for residues removed by masking
         residue_info: metadata in prepped order
     """
+    # Keep prepared residues unchanged so target/context lengths remain aligned.
+    # Only deduplicate masked residues to avoid ambiguous key lookups.
+    original_masked_len = len(masked_info)
+    masked_coords, masked_atom_mask, masked_info = _deduplicate_residue_entries(
+        masked_coords,
+        masked_atom_mask,
+        masked_info,
+    )
+    masked_duplicates_removed = original_masked_len - len(masked_info)
+
     prepped_keys = [_residue_key(meta) for meta in prepped_info]
     masked_keys = [_residue_key(meta) for meta in masked_info]
-    if len(set(prepped_keys)) != len(prepped_keys):
-        raise ValueError("Prepared structure contains duplicate residue identifiers")
-    if len(set(masked_keys)) != len(masked_keys):
-        raise ValueError("Masked structure contains duplicate residue identifiers")
 
     prepped_key_set = set(prepped_keys)
     unexpected_masked = set(masked_keys) - prepped_key_set
@@ -145,6 +183,7 @@ def align_prepped_and_masked(
     context_coords = torch.zeros_like(prepped_coords)
     context_atom_mask = torch.zeros_like(prepped_atom_mask)
     cdr_mask = torch.zeros(prepped_coords.shape[0], dtype=torch.bool)
+    residue_name_mismatches = 0
 
     for i, meta in enumerate(prepped_info):
         key = _residue_key(meta)
@@ -155,13 +194,21 @@ def align_prepped_and_masked(
             prepared_name = _normalize_residue_name(meta.get("residue_name", "UNK"))
             masked_name = _normalize_residue_name(masked_info[masked_i].get("residue_name", "UNK"))
             if prepared_name != masked_name:
-                raise ValueError(
-                    f"Residue identity mismatch for {key}: "
-                    f"prepared={prepared_name}, masked={masked_name}"
-                )
+                # Treat mismatched residue identities as masked so noisy labels
+                # do not corrupt context features.
+                residue_name_mismatches += 1
+                cdr_mask[i] = True
+                continue
             context_coords[i] = masked_coords[masked_i]
             context_atom_mask[i] = masked_atom_mask[masked_i]
 
+    if return_alignment_stats:
+        alignment_stats = {
+            "masked_duplicates_removed": int(masked_duplicates_removed),
+            "residue_name_mismatches": int(residue_name_mismatches),
+            "masked_positions_total": int(cdr_mask.sum().item()),
+        }
+        return context_coords, context_atom_mask, cdr_mask, prepped_info, alignment_stats
     return context_coords, context_atom_mask, cdr_mask, prepped_info
 
 
@@ -262,14 +309,33 @@ class AntibodyComplexPairDataset(Dataset):
         target_coords, target_atom_mask, target_info = load_pdb_as_tensor(str(prepped_path))
         masked_coords, masked_atom_mask, masked_info = load_pdb_as_tensor(str(masked_path))
 
-        context_coords, context_atom_mask, cdr_mask, residue_info = align_prepped_and_masked(
-            target_coords,
-            target_atom_mask,
-            target_info,
-            masked_coords,
-            masked_atom_mask,
-            masked_info,
-        )
+        try:
+            context_coords, context_atom_mask, cdr_mask, residue_info, alignment_stats = align_prepped_and_masked(
+                target_coords,
+                target_atom_mask,
+                target_info,
+                masked_coords,
+                masked_atom_mask,
+                masked_info,
+                return_alignment_stats=True,
+            )
+            alignment_stats["alignment_fallback_used"] = 0
+            alignment_stats["alignment_failures"] = 0
+        except ValueError as exc:
+            # Keep training resilient to malformed prepared/masked residue mappings.
+            # Fallback treats the whole structure as masked context.
+            context_coords = torch.zeros_like(target_coords)
+            context_atom_mask = torch.zeros_like(target_atom_mask)
+            cdr_mask = torch.ones(target_coords.shape[0], dtype=torch.bool)
+            residue_info = target_info
+            alignment_stats = {
+                "masked_duplicates_removed": 0,
+                "residue_name_mismatches": 0,
+                "masked_positions_total": int(cdr_mask.sum().item()),
+                "alignment_fallback_used": 1,
+                "alignment_failures": 1,
+                "failure_reason": str(exc),
+            }
 
         target_residue_type = torch.full((target_coords.shape[0],), -100, dtype=torch.long)
         chain_index = torch.zeros(target_coords.shape[0], dtype=torch.long)
@@ -294,6 +360,7 @@ class AntibodyComplexPairDataset(Dataset):
             "target_residue_type": target_residue_type,
             "chain_index": chain_index,
             "residue_info": residue_info,
+            "alignment_stats": alignment_stats,
         }
 
 
@@ -315,12 +382,24 @@ def pad_and_collate_complexes(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
     residue_lengths: List[int] = []
     sample_names: List[str] = []
     residue_info: List[List[Dict[str, Any]]] = []
+    alignment_stats: List[Dict[str, Any]] = []
+    alignment_summary = {
+        "masked_duplicates_removed": 0,
+        "residue_name_mismatches": 0,
+        "masked_positions_total": 0,
+        "alignment_fallback_used": 0,
+        "alignment_failures": 0,
+    }
 
     for i, item in enumerate(batch):
         length = item["target_coords"].shape[0]
         residue_lengths.append(length)
         sample_names.append(item["sample_name"])
         residue_info.append(item["residue_info"])
+        item_alignment_stats = item.get("alignment_stats", {})
+        alignment_stats.append(item_alignment_stats)
+        for key in alignment_summary:
+            alignment_summary[key] += int(item_alignment_stats.get(key, 0) or 0)
 
         target_coords[i, :length] = item["target_coords"]
         context_coords[i, :length] = item["context_coords"]
@@ -343,6 +422,8 @@ def pad_and_collate_complexes(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         "chain_index": chain_index,
         "residue_lengths": residue_lengths,
         "residue_info": residue_info,
+        "alignment_stats": alignment_stats,
+        "alignment_summary": alignment_summary,
     }
 
 
@@ -1349,15 +1430,17 @@ class StructuralJEPAEngine:
             & (torch.linalg.vector_norm(x_direction, dim=-1) > 1e-6)
             & (torch.linalg.vector_norm(cross, dim=-1) > 1e-6)
         )
-        missing_frame = cdr_mask & residue_mask & ~frame_valid
-        if missing_frame.any():
-            raise ValueError(
-                "Cannot construct framework coordinate frames for all CDR residues"
-            )
-
         x_axis = F.normalize(x_direction, dim=-1, eps=1e-8)
         z_axis = F.normalize(cross, dim=-1, eps=1e-8)
         y_axis = F.normalize(torch.cross(z_axis, x_axis, dim=-1), dim=-1, eps=1e-8)
+        x_axis = torch.nan_to_num(x_axis)
+        y_axis = torch.nan_to_num(y_axis)
+        z_axis = torch.nan_to_num(z_axis)
+
+        identity = torch.eye(3, device=context_coords.device, dtype=context_coords.dtype)
+        x_axis = torch.where(frame_valid.unsqueeze(-1), x_axis, identity[0])
+        y_axis = torch.where(frame_valid.unsqueeze(-1), y_axis, identity[1])
+        z_axis = torch.where(frame_valid.unsqueeze(-1), z_axis, identity[2])
         axes = torch.stack((x_axis, y_axis, z_axis), dim=-2)
         return anchor_ca, axes
 
