@@ -37,17 +37,23 @@ print(json.dumps(result, indent=4))
 
 ## Training
 
-`scripts/01_prepare_structures.ipynb` repairs each complex before assigning Fv/CDR
+To use the same prepared and masked PDB structures as in the examples, first download the dataset:
+```bash
+hf download silicobio/kukulu_prepared_antibody-antigen_structures --repo-type=dataset --local-dir data/pdbs
+```
+
+Otherwise, the logic to download and prepare the structures is in `scripts/00_download_structures.ipynb` and `scripts/01_prepare_structures.ipynb`, respectively. `scripts/01_prepare_structures.ipynb` repairs each complex before assigning Fv/CDR
 boundaries and preserves PDB insertion codes when trimming and masking loops.
-`scripts/02_train_jepa_model.ipynb` then:
+
+
+To train, use the logic in `scripts/02_train_jepa_model.ipynb`, which performs the following steps:
 
 - excludes benchmark PDBs and antibody-chain homologs at 95% identity;
 - groups duplicate PDB and exact heavy/light sequences across train/validation;
 - trains the local-frame, distance-aware encoder with framework-frame cosine diffusion; and
 - stores split provenance and sidechain templates in every checkpoint.
 
-Keep `paper/benchmarks/antibody_benchmarks.xlsx` fixed while training so checkpoint
-provenance describes the benchmark holdout that was actually used.
+Keep `paper/benchmarks/antibody_benchmarks.xlsx` fixed while training so checkpoint provenance describes the benchmark holdout that was actually used. The cached trainning split is in `data/cache/leakage_safe_split_manifest.json`.
 
 ## Benchmarking
 
