@@ -1,0 +1,15 @@
+/users/cford38/.conda/envs/kukulu/lib/python3.11/site-packages/torch/utils/data/dataloader.py:431: UserWarning: This DataLoader will create 8 worker processes in total. Our suggested max number of worker in current system is 1, which is smaller than what this DataLoader is going to create. Please be aware that excessive worker creation might get DataLoader running slow or even freeze, lower the worker number to avoid potential slowness/freeze if necessary.
+  self.check_worker_number_rationality()
+/users/cford38/.conda/envs/kukulu/lib/python3.11/site-packages/torch/utils/data/dataloader.py:437: UserWarning: This DataLoader will create 8 worker processes in total. Our suggested max number of worker in current system is 1, which is smaller than what this DataLoader is going to create. Please be aware that excessive worker creation might get DataLoader running slow or even freeze, lower the worker number to avoid potential slowness/freeze if necessary.
+  self.check_worker_number_rationality()
+Paired samples: 7943
+Using device: cuda
+Structure groups: 4,363
+Train samples: 7,158 | Val samples: 785
+DataLoader config: batch_size=32, num_workers=8
+Total model parameters: 7,764,644
+  step 0050/0224
+  step 0100/0224
+  step 0150/0224
+  step 0200/0224
+slurmstepd: error: *** JOB 26931100 ON str-gpu4 CANCELLED AT 2026-09-13T12:37:41 DUE TO TIME LIMIT ***

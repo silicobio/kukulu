@@ -72,6 +72,11 @@ def _normalize_residue_name(name: str) -> str:
     return normalized if normalized in AA_TO_INDEX else "UNK"
 
 
+def _antigen_chain_ids_from_sample_key(sample_key: str) -> set[str]:
+    parts = sample_key.split("__")
+    return set(parts[2]) if len(parts) >= 3 else set()
+
+
 def _select_atom_subset(coords: torch.Tensor, atom_mask: torch.Tensor, atom_names: Tuple[str, ...]) -> Tuple[torch.Tensor, torch.Tensor]:
     indices = torch.tensor([ATOM_INDEX_MAP[name] for name in atom_names], device=coords.device, dtype=torch.long)
     return coords.index_select(2, indices), atom_mask.index_select(2, indices)
@@ -189,6 +194,12 @@ def build_single_masked_batch(
             chain_to_index[chain_id] = len(chain_to_index)
         chain_index[i] = chain_to_index[chain_id]
 
+    antigen_chain_ids = _antigen_chain_ids_from_sample_key(sample_key)
+    antigen_mask = torch.tensor(
+        [str(info["chain_id"]) in antigen_chain_ids for info in residue_info],
+        dtype=torch.bool,
+    )
+
     return {
         "sample_name": [sample_key],
         "target_coords": target_coords.unsqueeze(0).to(device),
@@ -199,6 +210,7 @@ def build_single_masked_batch(
         "residue_mask": residue_mask_b,
         "target_residue_type": target_residue_type.unsqueeze(0).to(device),
         "chain_index": chain_index.unsqueeze(0).to(device),
+        "antigen_mask": antigen_mask.unsqueeze(0).to(device),
         "residue_lengths": [residue_len],
         "residue_info": [residue_info],
     }
@@ -228,6 +240,7 @@ class AntibodyComplexPairDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         prepped_path, masked_path = self.pairs[idx]
+        sample_name = _sample_key_from_filename(prepped_path)
 
         target_coords, target_atom_mask, target_info = load_pdb_as_tensor(str(prepped_path))
         masked_coords, masked_atom_mask, masked_info = load_pdb_as_tensor(str(masked_path))
@@ -253,8 +266,14 @@ class AntibodyComplexPairDataset(Dataset):
                 chain_to_index[chain_id] = len(chain_to_index)
             chain_index[i] = chain_to_index[chain_id]
 
+        antigen_chain_ids = _antigen_chain_ids_from_sample_key(sample_name)
+        antigen_mask = torch.tensor(
+            [str(info["chain_id"]) in antigen_chain_ids for info in residue_info],
+            dtype=torch.bool,
+        )
+
         return {
-            "sample_name": _sample_key_from_filename(prepped_path),
+            "sample_name": sample_name,
             "target_coords": target_coords,
             "target_atom_mask": target_atom_mask,
             "context_coords": context_coords,
@@ -263,6 +282,7 @@ class AntibodyComplexPairDataset(Dataset):
             "residue_mask": torch.ones(target_coords.shape[0], dtype=torch.bool),
             "target_residue_type": target_residue_type,
             "chain_index": chain_index,
+            "antigen_mask": antigen_mask,
             "residue_info": residue_info,
         }
 
@@ -281,6 +301,7 @@ def pad_and_collate_complexes(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
     residue_mask = torch.zeros((bsz, max_len), dtype=torch.bool)
     target_residue_type = torch.full((bsz, max_len), -100, dtype=torch.long)
     chain_index = torch.full((bsz, max_len), -1, dtype=torch.long)
+    antigen_mask = torch.zeros((bsz, max_len), dtype=torch.bool)
 
     residue_lengths: List[int] = []
     sample_names: List[str] = []
@@ -300,6 +321,7 @@ def pad_and_collate_complexes(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         residue_mask[i, :length] = item["residue_mask"]
         target_residue_type[i, :length] = item["target_residue_type"]
         chain_index[i, :length] = item["chain_index"]
+        antigen_mask[i, :length] = item["antigen_mask"]
 
     return {
         "sample_name": sample_names,
@@ -311,6 +333,7 @@ def pad_and_collate_complexes(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         "residue_mask": residue_mask,
         "target_residue_type": target_residue_type,
         "chain_index": chain_index,
+        "antigen_mask": antigen_mask,
         "residue_lengths": residue_lengths,
         "residue_info": residue_info,
     }
@@ -552,6 +575,7 @@ def atom37_reconstruction_loss(
         residue_loss = F.cross_entropy(
             pred_residue_logits[residue_supervision_mask],
             target_residue_type[residue_supervision_mask],
+            label_smoothing=0.05,
         )
     else:
         residue_loss = pred_coords.sum() * 0.0
@@ -770,6 +794,63 @@ def cdr_all_atom_geometry_loss(
     if not pair_mask.any():
         return pred_coords.sum() * 0.0
     return F.smooth_l1_loss(pred_dist[pair_mask], target_dist[pair_mask])
+
+
+def cdr_antigen_interface_loss(
+    pred_coords: torch.Tensor,
+    target_coords: torch.Tensor,
+    target_atom_mask: torch.Tensor,
+    cdr_mask: torch.Tensor,
+    residue_mask: torch.Tensor,
+    chain_index: torch.Tensor,
+    ca_index: int,
+    antigen_mask: torch.Tensor | None = None,
+    contact_cutoff: float = 8.0,
+    contact_width: float = 1.0,
+    clash_cutoff: float = 3.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Preserve native CDR-antigen contacts while discouraging CA clashes."""
+    sample_contact_losses: List[torch.Tensor] = []
+    sample_clash_losses: List[torch.Tensor] = []
+
+    for batch_idx in range(pred_coords.shape[0]):
+        cdr_tokens = cdr_mask[batch_idx] & residue_mask[batch_idx]
+        if not cdr_tokens.any():
+            continue
+
+        if antigen_mask is not None and antigen_mask[batch_idx].any():
+            antigen_tokens = residue_mask[batch_idx] & antigen_mask[batch_idx]
+        else:
+            cdr_chain_ids = torch.unique(chain_index[batch_idx, cdr_tokens])
+            antibody_tokens = torch.zeros_like(cdr_tokens)
+            for cdr_chain_id in cdr_chain_ids:
+                antibody_tokens |= chain_index[batch_idx] == cdr_chain_id
+            antigen_tokens = residue_mask[batch_idx] & (~antibody_tokens)
+        antigen_tokens &= target_atom_mask[batch_idx, :, ca_index] > 0.5
+        if not antigen_tokens.any():
+            continue
+
+        pred_distances = torch.cdist(
+            pred_coords[batch_idx, cdr_tokens, ca_index],
+            target_coords[batch_idx, antigen_tokens, ca_index],
+        )
+        target_distances = torch.cdist(
+            target_coords[batch_idx, cdr_tokens, ca_index],
+            target_coords[batch_idx, antigen_tokens, ca_index],
+        )
+        pred_contacts = torch.sigmoid((contact_cutoff - pred_distances) / contact_width)
+        target_contacts = torch.sigmoid((contact_cutoff - target_distances) / contact_width)
+
+        sample_contact_losses.append(F.mse_loss(pred_contacts, target_contacts))
+        sample_clash_losses.append(F.relu(clash_cutoff - pred_distances).pow(2).mean())
+
+    if not sample_contact_losses:
+        zero = pred_coords.sum() * 0.0
+        return zero, zero, zero
+
+    contact_loss = torch.stack(sample_contact_losses).mean()
+    clash_loss = torch.stack(sample_clash_losses).mean()
+    return contact_loss + clash_loss, contact_loss, clash_loss
 
 
 class StructuralJEPAEngine:
@@ -1496,6 +1577,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         recon_loss_weight: float = 1.0,
         boundary_loss_weight: float = 2.0,
         backbone_loss_weight: float = 1.0,
+        interface_loss_weight: float = 2.0,
         use_amp: bool = True,
     ):
         self.ema_decay = ema_decay
@@ -1503,6 +1585,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         self.recon_loss_weight = recon_loss_weight
         self.boundary_loss_weight = boundary_loss_weight
         self.backbone_loss_weight = backbone_loss_weight
+        self.interface_loss_weight = interface_loss_weight
         self.all_atom_geometry_loss_weight = 0.0
         self.amp_enabled = bool(use_amp and torch.cuda.is_available())
         self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.amp_enabled)
@@ -1602,6 +1685,16 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             residue_mask=residue_mask,
             polymer_edge_mask=polymer_edge_mask,
         )
+        interface_total, contact_loss, clash_loss = cdr_antigen_interface_loss(
+            pred_coords=x0_pred,
+            target_coords=target_coords,
+            target_atom_mask=target_atom_mask,
+            cdr_mask=cdr_mask,
+            residue_mask=residue_mask,
+            chain_index=chain_index,
+            ca_index=self.backbone_atom_names.index("CA"),
+            antigen_mask=batch.get("antigen_mask"),
+        )
 
         return {
             "diffusion_loss": diffusion_loss,
@@ -1611,6 +1704,9 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             "bond_loss": bond_loss,
             "angle_loss": angle_loss,
             "torsion_loss": torsion_loss,
+            "interface_loss": interface_total,
+            "contact_loss": contact_loss,
+            "clash_loss": clash_loss,
             "atom_loss": atom_loss,
             "coord_loss": coord_loss,
             "residue_loss": residue_loss,
@@ -1636,6 +1732,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
                 + self.recon_loss_weight * d["recon_total"]
                 + self.boundary_loss_weight * d["boundary_loss"]
                 + self.backbone_loss_weight * d["backbone_loss"]
+                + self.interface_loss_weight * d["interface_loss"]
             )
         return {
             "loss": float(total_loss.item()),
@@ -1646,6 +1743,9 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             "bond_loss": float(d["bond_loss"].item()),
             "angle_loss": float(d["angle_loss"].item()),
             "torsion_loss": float(d["torsion_loss"].item()),
+            "interface_loss": float(d["interface_loss"].item()),
+            "contact_loss": float(d["contact_loss"].item()),
+            "clash_loss": float(d["clash_loss"].item()),
             "atom_bce_loss": float(d["atom_loss"].item()),
             "coord_loss": float(d["coord_loss"].item()),
             "residue_ce_loss": float(d["residue_loss"].item()),
@@ -1671,6 +1771,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
                 + self.recon_loss_weight * d["recon_total"]
                 + self.boundary_loss_weight * d["boundary_loss"]
                 + self.backbone_loss_weight * d["backbone_loss"]
+                + self.interface_loss_weight * d["interface_loss"]
             )
 
         if self.amp_enabled:
@@ -1693,6 +1794,9 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             "bond_loss": float(d["bond_loss"].item()),
             "angle_loss": float(d["angle_loss"].item()),
             "torsion_loss": float(d["torsion_loss"].item()),
+            "interface_loss": float(d["interface_loss"].item()),
+            "contact_loss": float(d["contact_loss"].item()),
+            "clash_loss": float(d["clash_loss"].item()),
             "atom_bce_loss": float(d["atom_loss"].item()),
             "coord_loss": float(d["coord_loss"].item()),
             "residue_ce_loss": float(d["residue_loss"].item()),

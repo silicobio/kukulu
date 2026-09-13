@@ -13,7 +13,7 @@ def generate(
     antigen_chains: str = "A",
     atom_presence_threshold: float = 0.5,
     sample_residues: bool = True,
-    residue_temperature: float = 1.0,
+    residue_temperature: float = 0.8,
     rebuild_sidechains: bool = True,
     use_global_templates: bool = True,
     relax_max_iterations: int = 0,

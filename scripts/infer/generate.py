@@ -33,6 +33,10 @@ from scripts.train.jepa import BackboneLoopEngine, StructuralJEPAEngine, align_p
 from scripts.evaluate.haddock import haddock3_score
 
 
+def _parse_antigen_chain_ids(antigen_chains: str) -> List[str]:
+    return [chain.strip() for chain in str(antigen_chains).split("|") if chain.strip()]
+
+
 def _load_engine(checkpoint_path: str | Path, device: torch.device):
     ckpt = torch.load(str(checkpoint_path), map_location=device)
     model_config = ckpt.get("model_config") or {}
@@ -110,6 +114,7 @@ def _build_batch_from_ppdbs(
     prepared_ppdb: PandasPdb,
     masked_ppdb: PandasPdb,
     sample_name: str,
+    antigen_chain_ids: List[str],
     device: torch.device,
 ) -> Dict[str, Any]:
     target_coords, target_atom_mask, target_info = _ppdb_to_tensors(prepared_ppdb)
@@ -140,6 +145,12 @@ def _build_batch_from_ppdbs(
             chain_to_index[chain_id] = len(chain_to_index)
         chain_index[i] = chain_to_index[chain_id]
 
+    antigen_chain_set = set(antigen_chain_ids)
+    antigen_mask = torch.tensor(
+        [str(info.get("chain_id", "")) in antigen_chain_set for info in residue_info],
+        dtype=torch.bool,
+    )
+
     return {
         "sample_name": [sample_name],
         "target_coords": target_coords.unsqueeze(0).to(device),
@@ -150,6 +161,7 @@ def _build_batch_from_ppdbs(
         "residue_mask": torch.ones((1, residue_len), dtype=torch.bool, device=device),
         "target_residue_type": target_residue_type.unsqueeze(0).to(device),
         "chain_index": chain_index.unsqueeze(0).to(device),
+        "antigen_mask": antigen_mask.unsqueeze(0).to(device),
         "residue_lengths": [residue_len],
         "residue_info": [residue_info],
     }
@@ -241,7 +253,7 @@ def generate(
     antigen_chains: str = "A",
     atom_presence_threshold: float = 0.5,
     sample_residues: bool = True,
-    residue_temperature: float = 1.0,
+    residue_temperature: float = 0.8,
     rebuild_sidechains: bool = True,
     use_global_templates: bool = True,
     relax_max_iterations: int = 0,
@@ -256,18 +268,20 @@ def generate(
     pdb_path = Path(pdb_path)
     sample_name = pdb_path.stem
 
+    antigen_chain_ids = _parse_antigen_chain_ids(antigen_chains)
+
     metadata: Dict[str, Any] = {
         "pdb_id": sample_name,
         "h_chain": h_chain,
         "l_chain": l_chain,
-        "antigen_chains": antigen_chains.split("|"),
+        "antigen_chains": antigen_chain_ids,
         "errors": [],
     }
 
     try:
         engine = _get_cached_engine(checkpoint_path=checkpoint_path, device=resolved_device)
 
-        fixed_pdb_buffer = fix_structure(pdb_path, [h_chain, l_chain] + antigen_chains.split("|"))
+        fixed_pdb_buffer = fix_structure(pdb_path, [h_chain, l_chain] + antigen_chain_ids)
         fixed_pdb_buffer.seek(0)
 
         fv_cdr_info = find_fv_and_cdrs(pdb_path, h_chain, l_chain)
@@ -331,6 +345,7 @@ def generate(
             prepared_ppdb=prepared_ppdb,
             masked_ppdb=masked_ppdb,
             sample_name=sample_name,
+            antigen_chain_ids=antigen_chain_ids,
             device=resolved_device,
         )
 
@@ -380,7 +395,7 @@ def generate(
         metadata["generated_l_seq"] = generated_l_seq
         metadata["generated_cdr_residue_count"] = int(cdr_mask.sum().item())
 
-        chains_to_keep = [h_chain, l_chain] + antigen_chains.split("|")
+        chains_to_keep = [h_chain, l_chain] + antigen_chain_ids
         logging.info(f"\tFixing generated PDB with same structure logic as input")
         fixed_generated_pdb = _fix_pdb_string_with_structure_logic(generated_pdb, chains_to_keep)
         # metadata["fixed_generated_pdb"] = fixed_generated_pdb
