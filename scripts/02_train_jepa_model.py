@@ -134,6 +134,7 @@ def train(device):
         device=device,
         num_loops=3,
         num_sampling_steps=50,
+        num_diffusion_samples=25,
         max_samples=1,
         seed=SEED,
     )
@@ -148,7 +149,8 @@ def train(device):
         "ipSAE rewards: "
         f"every {training_config.reward_every} steps, "
         f"weight={training_config.reward_weight}, "
-        f"temperature={training_config.reward_temperature}"
+        f"temperature={training_config.reward_temperature}, "
+        f"fold ensemble={ipsae_scorer.num_diffusion_samples}"
     )
 
     checkpoint_path = DATA_DIR / "models" / "kukulu_20260911_ipsae.pt"

@@ -4,6 +4,7 @@ import importlib
 import json
 import tempfile
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import torch
@@ -36,6 +37,12 @@ THREE_TO_ONE = {
     "TYR": "Y",
     "VAL": "V",
 }
+
+
+def _median_score(scores: list[float]) -> float:
+    if not scores:
+        raise ValueError("Cannot calculate a median ipSAE score without values")
+    return float(median(scores))
 
 
 def _generated_chain_sequences(
@@ -83,7 +90,7 @@ def _generated_chain_sequences(
 
 
 class ESMFoldIPSAEScorer:
-    """Lazily folds sampled antibody-antigen sequences and returns ipSAE rewards."""
+    """Fold an ensemble and reward the median antibody-antigen ipSAE score."""
 
     def __init__(
         self,
@@ -91,7 +98,7 @@ class ESMFoldIPSAEScorer:
         device: str | torch.device = "cpu",
         num_loops: int = 3,
         num_sampling_steps: int = 50,
-        num_diffusion_samples: int = 1,
+        num_diffusion_samples: int = 25,
         max_samples: int = 1,
         seed: int = 0,
     ) -> None:
@@ -105,6 +112,8 @@ class ESMFoldIPSAEScorer:
         self._model = None
         self._builder = None
         self._input_types = None
+        if self.num_diffusion_samples < 1:
+            raise ValueError("num_diffusion_samples must be positive")
 
     def _load_folding_model(self) -> None:
         if self._model is not None:
@@ -155,25 +164,11 @@ class ESMFoldIPSAEScorer:
             seed=self.seed,
             lm_dropout=0.0,
         )
-        if isinstance(result, list):
-            raise ValueError("ipSAE training requires num_diffusion_samples=1")
-        if result.pae is None:
-            raise RuntimeError("ESMFold2 did not return a PAE matrix")
-
-        pae = result.pae.detach().float().cpu()
-        if pae.ndim > 2:
-            pae = pae.squeeze(0)
         token_chain_ids = [
             chain_id
             for chain_id, sequence in chain_sequences.items()
             for _ in sequence
         ]
-        if pae.shape != (len(token_chain_ids), len(token_chain_ids)):
-            raise RuntimeError(
-                f"ESMFold2 PAE shape {tuple(pae.shape)} does not match "
-                f"{len(token_chain_ids)} generated residues"
-            )
-
         antibody_group = self._group_spec(antibody_ids)
         antigen_group = self._group_spec(antigen_ids)
         groups = tuple(
@@ -184,37 +179,66 @@ class ESMFoldIPSAEScorer:
             )
             if len(ids) > 1
         )
+        results = result if isinstance(result, list) else [result]
+        if len(results) != self.num_diffusion_samples:
+            raise RuntimeError(
+                f"ESMFold2 returned {len(results)} samples; "
+                f"expected {self.num_diffusion_samples}"
+            )
+
+        ensemble_scores: list[float] = []
         with tempfile.TemporaryDirectory(prefix="kukulu-ipsae-") as temp_dir:
             temp_path = Path(temp_dir)
-            structure_path = temp_path / "folded.cif"
-            pae_path = temp_path / "folded_pae.json"
-            structure_path.write_text(result.complex.to_mmcif(), encoding="utf-8")
-            pae_path.write_text(
-                json.dumps(
-                    {
-                        "pae": pae.tolist(),
-                        "token_chain_ids": token_chain_ids,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            scored = score_interactions(
-                pae_path,
-                structure_path,
-                groups=groups,
-            )
-        score = scored.get_score(
-            antibody_group,
-            antigen_group,
-            metric="ipSAE",
-            score_type="max",
-        )
-        if score is None:
-            raise RuntimeError(
-                f"ipSAE could not score antibody group {antibody_group} "
-                f"against antigen group {antigen_group}"
-            )
-        return float(score)
+            for sample_index, sample_result in enumerate(results):
+                if sample_result.pae is None:
+                    raise RuntimeError(
+                        f"ESMFold2 sample {sample_index + 1} did not return a PAE matrix"
+                    )
+                pae = sample_result.pae.detach().float().cpu()
+                if pae.ndim > 2:
+                    pae = pae.squeeze(0)
+                expected_shape = (len(token_chain_ids), len(token_chain_ids))
+                if pae.shape != expected_shape:
+                    raise RuntimeError(
+                        f"ESMFold2 sample {sample_index + 1} PAE shape "
+                        f"{tuple(pae.shape)} does not match {len(token_chain_ids)} "
+                        "generated residues"
+                    )
+
+                structure_path = temp_path / f"folded_{sample_index:03d}.cif"
+                pae_path = temp_path / f"folded_{sample_index:03d}_pae.json"
+                structure_path.write_text(
+                    sample_result.complex.to_mmcif(), encoding="utf-8"
+                )
+                pae_path.write_text(
+                    json.dumps(
+                        {
+                            "pae": pae.tolist(),
+                            "token_chain_ids": token_chain_ids,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                scored = score_interactions(
+                    pae_path,
+                    structure_path,
+                    groups=groups,
+                )
+                score = scored.get_score(
+                    antibody_group,
+                    antigen_group,
+                    metric="ipSAE",
+                    score_type="max",
+                )
+                if score is None:
+                    raise RuntimeError(
+                        f"ipSAE could not score ESMFold2 sample {sample_index + 1}: "
+                        f"antibody group {antibody_group} / "
+                        f"antigen group {antigen_group}"
+                    )
+                ensemble_scores.append(float(score))
+
+        return _median_score(ensemble_scores)
 
     def __call__(
         self,

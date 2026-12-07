@@ -1,6 +1,5 @@
 import sys
 from pathlib import Path
-
 import pytest
 import torch
 
@@ -9,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.train.ipsae_reward import (
     ESMFoldIPSAEScorer,
     _generated_chain_sequences,
+    _median_score,
 )
 from scripts.train.jepa import BackboneLoopEngine, DiffusionConfig
 
@@ -41,6 +41,14 @@ def test_generated_sequences_replace_only_cdr_residues():
 
 def test_group_spec_is_stable_and_compatible_with_ipsae():
     assert ESMFoldIPSAEScorer._group_spec({"L", "H"}) == "H+L"
+
+
+def test_ensemble_reward_uses_median_not_outlier_mean():
+    assert _median_score([0.1, 0.1, 0.6, 0.9, 0.9]) == pytest.approx(0.6)
+
+
+def test_ensemble_size_defaults_to_twenty_five():
+    assert ESMFoldIPSAEScorer().num_diffusion_samples >= 25
 
 
 def test_engine_step_accepts_external_policy_reward():
