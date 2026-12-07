@@ -4,7 +4,7 @@ import copy
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -1589,6 +1589,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         self.all_atom_geometry_loss_weight = 0.0
         self.amp_enabled = bool(use_amp and torch.cuda.is_available())
         self.grad_scaler = torch.amp.GradScaler("cuda", enabled=self.amp_enabled)
+        self.reward_baseline = 0.0
 
         self.backbone_atom_names = BACKBONE_ATOMS
         self.backbone_atom_indices = tuple(ATOM_INDEX_MAP[name] for name in BACKBONE_ATOMS)
@@ -1707,6 +1708,7 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             "interface_loss": interface_total,
             "contact_loss": contact_loss,
             "clash_loss": clash_loss,
+            "residue_logits": residue_logits,
             "atom_loss": atom_loss,
             "coord_loss": coord_loss,
             "residue_loss": residue_loss,
@@ -1751,7 +1753,20 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             "residue_ce_loss": float(d["residue_loss"].item()),
         }
 
-    def step(self, optimizer: torch.optim.Optimizer, batch: Dict[str, Any]) -> Dict[str, Any]:
+    def step(
+        self,
+        optimizer: torch.optim.Optimizer,
+        batch: Dict[str, Any],
+        reward_scorer: Callable[[Dict[str, Any], torch.Tensor], Tuple[torch.Tensor, torch.Tensor]] | None = None,
+        reward_weight: float = 0.0,
+        reward_temperature: float = 1.0,
+        max_grad_norm: float = 1.0,
+    ) -> Dict[str, Any]:
+        if reward_temperature <= 0:
+            raise ValueError("reward_temperature must be positive")
+        if max_grad_norm <= 0:
+            raise ValueError("max_grad_norm must be positive")
+
         self._set_train()
         optimizer.zero_grad(set_to_none=True)
 
@@ -1774,12 +1789,42 @@ class BackboneLoopEngine(StructuralJEPAEngine):
                 + self.interface_loss_weight * d["interface_loss"]
             )
 
+        reward_mean = 0.0
+        policy_loss = loss.new_zeros(())
+        scored_count = 0
+        if reward_scorer is not None and reward_weight > 0.0:
+            token_mask = batch["cdr_mask"] & batch["residue_mask"]
+            distribution = torch.distributions.Categorical(
+                logits=d["residue_logits"].float() / reward_temperature
+            )
+            sampled_residue_ids = distribution.sample()
+            rewards, scored_mask = reward_scorer(batch, sampled_residue_ids)
+            rewards = rewards.to(loss.device, dtype=loss.dtype)
+            scored_mask = scored_mask.to(loss.device, dtype=torch.bool)
+            if rewards.shape != scored_mask.shape or rewards.ndim != 1:
+                raise ValueError("reward_scorer must return matching one-dimensional rewards and masks")
+
+            if scored_mask.any():
+                scored_count = int(scored_mask.sum().item())
+                reward_mean = float(rewards[scored_mask].float().mean().item())
+                advantages = rewards - float(self.reward_baseline)
+                token_counts = token_mask.sum(dim=1).clamp_min(1)
+                log_probs = (
+                    distribution.log_prob(sampled_residue_ids) * token_mask
+                ).sum(dim=1) / token_counts
+                policy_loss = -(advantages[scored_mask].detach() * log_probs[scored_mask]).mean()
+                loss = loss + reward_weight * policy_loss
+                self.reward_baseline += 0.1 * (reward_mean - self.reward_baseline)
+
         if self.amp_enabled:
             self.grad_scaler.scale(loss).backward()
+            self.grad_scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(self.parameters(), max_grad_norm)
             self.grad_scaler.step(optimizer)
             self.grad_scaler.update()
         else:
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.parameters(), max_grad_norm)
             optimizer.step()
 
         with torch.no_grad():
@@ -1797,6 +1842,10 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             "interface_loss": float(d["interface_loss"].item()),
             "contact_loss": float(d["contact_loss"].item()),
             "clash_loss": float(d["clash_loss"].item()),
+            "policy_reward_loss": float(policy_loss.item()),
+            "ipsae_reward": reward_mean,
+            "ipsae_reward_baseline": float(self.reward_baseline),
+            "ipsae_scored_count": scored_count,
             "atom_bce_loss": float(d["atom_loss"].item()),
             "coord_loss": float(d["coord_loss"].item()),
             "residue_ce_loss": float(d["residue_loss"].item()),
