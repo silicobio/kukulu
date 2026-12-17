@@ -134,7 +134,7 @@ def train(device):
         device=device,
         num_loops=3,
         num_sampling_steps=50,
-        num_diffusion_samples=25,
+        num_diffusion_samples=4,
         max_samples=1,
         seed=SEED,
     )
@@ -153,7 +153,7 @@ def train(device):
         f"fold ensemble={ipsae_scorer.num_diffusion_samples}"
     )
 
-    checkpoint_path = DATA_DIR / "models" / "kukulu_20260911_ipsae.pt"
+    checkpoint_path = DATA_DIR / "models" / "kukulu_20261217_ipsae.pt"
     training_result = fit_with_ipsae(
         engine=engine,
         optimizer=optimizer,
