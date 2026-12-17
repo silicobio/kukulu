@@ -240,6 +240,7 @@ class ESMFoldIPSAEScorer:
 
         return _median_score(ensemble_scores)
 
+    @torch.no_grad()
     def __call__(
         self,
         batch: dict[str, Any],
