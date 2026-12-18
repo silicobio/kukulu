@@ -15,6 +15,31 @@ except ImportError:  # pragma: no cover - notebook execution from scripts/
     from convert.atom37_torch import AMINO_ACIDS
 
 
+# ``torch.OutOfMemoryError`` is the modern spelling; the legacy CUDA class is kept so
+# the guard in ``__call__`` also fires on older torch builds.
+_OOM_TYPES = tuple(
+    error_type
+    for error_type in (
+        getattr(torch, "OutOfMemoryError", None),
+        getattr(torch.cuda, "OutOfMemoryError", None),
+    )
+    if error_type is not None
+)
+
+
+def _is_oom(error: BaseException) -> bool:
+    """True when ``error`` is a CUDA out-of-memory failure."""
+    if _OOM_TYPES and isinstance(error, _OOM_TYPES):
+        return True
+    return isinstance(error, RuntimeError) and "out of memory" in str(error).lower()
+
+
+def _release_cuda_memory() -> None:
+    """Hand cached blocks back to the driver so a large fold can be mapped."""
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 THREE_TO_ONE = {
     "ALA": "A",
     "ARG": "R",
@@ -155,15 +180,23 @@ class ESMFoldIPSAEScorer:
                 for chain_id in chain_sequences
             ]
         )
-        result = self._builder.fold(
-            self._model,
-            prediction_input,
-            num_loops=self.num_loops,
-            num_sampling_steps=self.num_sampling_steps,
-            num_diffusion_samples=self.num_diffusion_samples,
-            seed=self.seed,
-            lm_dropout=0.0,
-        )
+        # Fold one diffusion sample per call. Folding the ensemble in a single call
+        # allocates every sample's activations at once, which is what pushed the GPU
+        # past capacity while the training graph for the batch was still resident.
+        _release_cuda_memory()
+        results: list[Any] = []
+        for sample_offset in range(self.num_diffusion_samples):
+            folded = self._builder.fold(
+                self._model,
+                prediction_input,
+                num_loops=self.num_loops,
+                num_sampling_steps=self.num_sampling_steps,
+                num_diffusion_samples=1,
+                seed=self.seed + sample_offset,
+                lm_dropout=0.0,
+            )
+            results.extend(folded if isinstance(folded, list) else [folded])
+
         token_chain_ids = [
             chain_id
             for chain_id, sequence in chain_sequences.items()
@@ -179,7 +212,6 @@ class ESMFoldIPSAEScorer:
             )
             if len(ids) > 1
         )
-        results = result if isinstance(result, list) else [result]
         if len(results) != self.num_diffusion_samples:
             raise RuntimeError(
                 f"ESMFold2 returned {len(results)} samples; "
@@ -237,7 +269,12 @@ class ESMFoldIPSAEScorer:
                         f"antigen group {antigen_group}"
                     )
                 ensemble_scores.append(float(score))
+                # Release the folded structure and its PAE as soon as it is scored
+                # rather than holding the whole ensemble until the loop ends.
+                results[sample_index] = None
+                del sample_result
 
+        _release_cuda_memory()
         return _median_score(ensemble_scores)
 
     @torch.no_grad()
@@ -254,7 +291,29 @@ class ESMFoldIPSAEScorer:
         rewards = torch.zeros(batch_size, dtype=torch.float32)
         scored_mask = torch.zeros(batch_size, dtype=torch.bool)
         for batch_index in indices:
-            rewards[batch_index] = self.score_one(batch, sampled_residue_ids, batch_index)
+            try:
+                rewards[batch_index] = self.score_one(
+                    batch, sampled_residue_ids, batch_index
+                )
+            except Exception as error:  # noqa: BLE001 - re-raised unless it is an OOM
+                if not _is_oom(error):
+                    raise
+                # Skipping one reward sample costs a single policy-gradient update;
+                # raising costs the whole run. ``scored_mask`` stays False, so the
+                # caller simply trains without the reward term for this step.
+                _release_cuda_memory()
+                names = batch.get("sample_name") or []
+                label = (
+                    names[batch_index]
+                    if batch_index < len(names)
+                    else f"batch index {batch_index}"
+                )
+                print(
+                    f"WARNING: ipSAE reward skipped for {label}: CUDA out of memory "
+                    "during ESMFold2 folding",
+                    flush=True,
+                )
+                continue
             scored_mask[batch_index] = True
         return rewards, scored_mask
 
