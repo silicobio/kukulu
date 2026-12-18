@@ -15,6 +15,8 @@ class IPSAETrainingConfig:
     reward_every: int = 100
     reward_weight: float = 1.0
     reward_temperature: float = 1.0
+    reward_group_size: int = 4
+    reward_advantage_norm: bool = True
     validation_interval: int = 5
     checkpoint_scale: float = 20.0
     max_grad_norm: float = 1.0
@@ -25,6 +27,8 @@ class IPSAETrainingConfig:
             raise ValueError("reward_every and validation_interval must be positive")
         if self.reward_weight < 0 or self.reward_temperature <= 0:
             raise ValueError("reward_weight must be nonnegative and reward_temperature positive")
+        if self.reward_group_size < 1:
+            raise ValueError("reward_group_size must be at least 1")
 
 
 METRIC_KEYS = (
@@ -79,6 +83,8 @@ def _run_epoch(
                 reward_scorer=reward_scorer,
                 reward_weight=config.reward_weight,
                 reward_temperature=config.reward_temperature,
+                reward_group_size=config.reward_group_size,
+                reward_advantage_norm=config.reward_advantage_norm,
                 max_grad_norm=config.max_grad_norm,
             )
         else:
@@ -191,6 +197,7 @@ def fit_with_ipsae(
     model_config: dict[str, Any],
     config: IPSAETrainingConfig = IPSAETrainingConfig(),
     resume_from: str | Path | None = None,
+    reset_objective: bool = False,
 ) -> dict[str, Any]:
     checkpoint_path = Path(checkpoint_path)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -216,9 +223,20 @@ def fit_with_ipsae(
         )
         start_epoch = restored["epoch"]
         global_step = restored["global_step"]
-        best_validation_objective = restored["best_validation_objective"]
-        best_validation_ipsae = restored["best_validation_ipsae"]
-        epochs_without_improvement = restored["epochs_without_improvement"]
+        if reset_objective:
+            # Changing the reward changes what the objective measures, so the stored
+            # best is not comparable with what the new epochs will score. Keeping it
+            # would let the first epoch under a larger reward look like an
+            # improvement for that reason alone.
+            print(
+                "Resumed weights but reset the objective: "
+                f"best {restored['best_validation_objective']:.4f} discarded.",
+                flush=True,
+            )
+        else:
+            best_validation_objective = restored["best_validation_objective"]
+            best_validation_ipsae = restored["best_validation_ipsae"]
+            epochs_without_improvement = restored["epochs_without_improvement"]
         if start_epoch >= config.epochs:
             print(
                 f"Checkpoint is already at epoch {start_epoch} of {config.epochs}; "

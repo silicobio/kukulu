@@ -70,6 +70,33 @@ def _median_score(scores: list[float]) -> float:
     return float(median(scores))
 
 
+ENSEMBLE_REDUCTIONS = ("mean", "max", "median")
+
+
+def _reduce_scores(scores: list[float], reduction: str) -> float:
+    """Collapse one sequence's folded ensemble into a single reward.
+
+    ipSAE returns exactly 0 whenever a fold has no residue pair under its PAE
+    cutoff, so the ensemble is zero-inflated. A median is 0 unless at least half
+    the folds score, which discards every sequence that folded confidently only
+    once; with four folds that was most of them. The default here is the mean,
+    which keeps a lone confident fold in the reward while still damping a lucky
+    one, and ``max`` is available when the ensemble best is what should be
+    rewarded.
+    """
+    if not scores:
+        raise ValueError("Cannot reduce an ipSAE ensemble without values")
+    if reduction == "mean":
+        return float(sum(scores) / len(scores))
+    if reduction == "max":
+        return float(max(scores))
+    if reduction == "median":
+        return _median_score(scores)
+    raise ValueError(
+        f"Unknown ensemble reduction {reduction!r}; expected one of {ENSEMBLE_REDUCTIONS}"
+    )
+
+
 def _generated_chain_sequences(
     batch: dict[str, Any],
     sampled_residue_ids: torch.Tensor,
@@ -115,7 +142,7 @@ def _generated_chain_sequences(
 
 
 class ESMFoldIPSAEScorer:
-    """Fold an ensemble and reward the median antibody-antigen ipSAE score."""
+    """Fold an ensemble and reward the reduced antibody-antigen ipSAE score."""
 
     def __init__(
         self,
@@ -124,7 +151,9 @@ class ESMFoldIPSAEScorer:
         num_loops: int = 3,
         num_sampling_steps: int = 50,
         num_diffusion_samples: int = 25,
+        fold_chunk: int = 1,
         max_samples: int = 1,
+        ensemble_reduction: str = "mean",
         seed: int = 0,
     ) -> None:
         self.model_id = model_id
@@ -132,7 +161,16 @@ class ESMFoldIPSAEScorer:
         self.num_loops = num_loops
         self.num_sampling_steps = num_sampling_steps
         self.num_diffusion_samples = num_diffusion_samples
+        if fold_chunk < 1:
+            raise ValueError("fold_chunk must be at least 1")
+        self.fold_chunk = fold_chunk
         self.max_samples = max_samples
+        if ensemble_reduction not in ENSEMBLE_REDUCTIONS:
+            raise ValueError(
+                f"ensemble_reduction must be one of {ENSEMBLE_REDUCTIONS}, "
+                f"got {ensemble_reduction!r}"
+            )
+        self.ensemble_reduction = ensemble_reduction
         self.seed = seed
         self._model = None
         self._builder = None
@@ -155,6 +193,19 @@ class ESMFoldIPSAEScorer:
         ).eval()
         self._builder = esmfold2.ESMFold2InputBuilder()
         self._input_types = esmfold2.ProteinInput, esmfold2.StructurePredictionInput
+
+    def _fold_chunk(self, prediction_input: Any, size: int, offset: int) -> list[Any]:
+        """Fold ``size`` diffusion samples in one call, seeded from ``offset``."""
+        folded = self._builder.fold(
+            self._model,
+            prediction_input,
+            num_loops=self.num_loops,
+            num_sampling_steps=self.num_sampling_steps,
+            num_diffusion_samples=size,
+            seed=self.seed + offset,
+            lm_dropout=0.0,
+        )
+        return list(folded) if isinstance(folded, list) else [folded]
 
     def score_one(
         self,
@@ -180,22 +231,32 @@ class ESMFoldIPSAEScorer:
                 for chain_id in chain_sequences
             ]
         )
-        # Fold one diffusion sample per call. Folding the ensemble in a single call
-        # allocates every sample's activations at once, which is what pushed the GPU
-        # past capacity while the training graph for the batch was still resident.
+        # Fold the ensemble in chunks. One call for everything allocates every
+        # sample's activations at once, which is what pushed the GPU past capacity
+        # while the training graph was still resident; one sample per call is safe
+        # but slow. When folding has a GPU to itself a large chunk is both safe and
+        # much faster, and a chunk that turns out not to fit drops back to single
+        # folds rather than losing the sequence's score.
         _release_cuda_memory()
         results: list[Any] = []
-        for sample_offset in range(self.num_diffusion_samples):
-            folded = self._builder.fold(
-                self._model,
-                prediction_input,
-                num_loops=self.num_loops,
-                num_sampling_steps=self.num_sampling_steps,
-                num_diffusion_samples=1,
-                seed=self.seed + sample_offset,
-                lm_dropout=0.0,
-            )
-            results.extend(folded if isinstance(folded, list) else [folded])
+        chunk = max(1, min(self.fold_chunk, self.num_diffusion_samples))
+        offset = 0
+        while offset < self.num_diffusion_samples:
+            size = min(chunk, self.num_diffusion_samples - offset)
+            try:
+                results.extend(self._fold_chunk(prediction_input, size, offset))
+            except Exception as error:  # noqa: BLE001 - re-raised unless an OOM
+                if size == 1 or not _is_oom(error):
+                    raise
+                _release_cuda_memory()
+                print(
+                    f"WARNING: folding {size} samples at once ran out of memory; "
+                    "falling back to one fold at a time for this sequence",
+                    flush=True,
+                )
+                chunk = 1
+                continue
+            offset += size
 
         token_chain_ids = [
             chain_id
@@ -275,7 +336,7 @@ class ESMFoldIPSAEScorer:
                 del sample_result
 
         _release_cuda_memory()
-        return _median_score(ensemble_scores)
+        return _reduce_scores(ensemble_scores, self.ensemble_reduction)
 
     @torch.no_grad()
     def __call__(
@@ -283,38 +344,62 @@ class ESMFoldIPSAEScorer:
         batch: dict[str, Any],
         sampled_residue_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        batch_size = int(sampled_residue_ids.shape[0])
+        """Fold sampled sequences and return their ipSAE rewards.
+
+        ``sampled_residue_ids`` is either ``(batch, length)``, one sampled sequence
+        per complex, or ``(group, batch, length)``, several sequences sampled for
+        the same complexes. The grouped form lets the caller take each complex's
+        advantage against its own samples rather than a running baseline, so a
+        complex whose samples all score the same contributes no gradient at all.
+        Rewards and the scored mask come back shaped like the input without its
+        length axis.
+        """
+        grouped = sampled_residue_ids.ndim == 3
+        if sampled_residue_ids.ndim not in (2, 3):
+            raise ValueError(
+                "sampled_residue_ids must be (batch, length) or (group, batch, length)"
+            )
+        group_count = int(sampled_residue_ids.shape[0]) if grouped else 1
+        batch_size = int(sampled_residue_ids.shape[1 if grouped else 0])
         if batch_size == 0:
             raise ValueError("Cannot score an empty batch")
         sample_count = min(self.max_samples, batch_size)
         indices = torch.randperm(batch_size)[:sample_count].tolist()
-        rewards = torch.zeros(batch_size, dtype=torch.float32)
-        scored_mask = torch.zeros(batch_size, dtype=torch.bool)
-        for batch_index in indices:
-            try:
-                rewards[batch_index] = self.score_one(
-                    batch, sampled_residue_ids, batch_index
-                )
-            except Exception as error:  # noqa: BLE001 - re-raised unless it is an OOM
-                if not _is_oom(error):
-                    raise
-                # Skipping one reward sample costs a single policy-gradient update;
-                # raising costs the whole run. ``scored_mask`` stays False, so the
-                # caller simply trains without the reward term for this step.
-                _release_cuda_memory()
-                names = batch.get("sample_name") or []
-                label = (
-                    names[batch_index]
-                    if batch_index < len(names)
-                    else f"batch index {batch_index}"
-                )
-                print(
-                    f"WARNING: ipSAE reward skipped for {label}: CUDA out of memory "
-                    "during ESMFold2 folding",
-                    flush=True,
-                )
-                continue
-            scored_mask[batch_index] = True
+        shape = (group_count, batch_size) if grouped else (batch_size,)
+        rewards = torch.zeros(shape, dtype=torch.float32)
+        scored_mask = torch.zeros(shape, dtype=torch.bool)
+
+        names = batch.get("sample_name") or []
+        for group_index in range(group_count):
+            ids = sampled_residue_ids[group_index] if grouped else sampled_residue_ids
+            for batch_index in indices:
+                try:
+                    score = self.score_one(batch, ids, batch_index)
+                except Exception as error:  # noqa: BLE001 - re-raised unless an OOM
+                    if not _is_oom(error):
+                        raise
+                    # Skipping one sample costs a single policy-gradient term;
+                    # raising costs the whole run. Its mask entry stays False, so
+                    # the caller simply trains without it.
+                    _release_cuda_memory()
+                    label = (
+                        names[batch_index]
+                        if batch_index < len(names)
+                        else f"batch index {batch_index}"
+                    )
+                    print(
+                        f"WARNING: ipSAE reward skipped for {label} "
+                        f"(sample {group_index + 1} of {group_count}): CUDA out of "
+                        "memory during ESMFold2 folding",
+                        flush=True,
+                    )
+                    continue
+                if grouped:
+                    rewards[group_index, batch_index] = score
+                    scored_mask[group_index, batch_index] = True
+                else:
+                    rewards[batch_index] = score
+                    scored_mask[batch_index] = True
         return rewards, scored_mask
 
     @staticmethod

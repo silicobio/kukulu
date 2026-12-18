@@ -1753,6 +1753,36 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             "residue_ce_loss": float(d["residue_loss"].item()),
         }
 
+    @staticmethod
+    def _group_relative_advantages(
+        rewards: torch.Tensor,
+        scored_mask: torch.Tensor,
+        normalize: bool = True,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        """Centre each complex's sampled rewards on that complex's own samples.
+
+        A running baseline gives a complex whose samples all scored 0 an advantage
+        of -baseline, so the update pushes those sequences down for no reason other
+        than that the folding model could not score them. Centring within the group
+        makes that case exactly 0, and no gradient flows.
+
+        With ``normalize`` the centred rewards are divided by the group's own spread,
+        which puts the advantage on an O(1) scale instead of the O(0.02) scale of raw
+        ipSAE values, so ``reward_weight`` means roughly what it says. Groups whose
+        samples all scored alike have no spread and stay at 0.
+        """
+        mask = scored_mask.to(rewards.dtype)
+        counts = mask.sum(dim=0).clamp_min(1.0)
+        mean = (rewards * mask).sum(dim=0) / counts
+        centred = (rewards - mean) * mask
+        if not normalize:
+            return centred
+        std = ((centred.pow(2) * mask).sum(dim=0) / counts).sqrt()
+        usable = (std > eps).unsqueeze(0).expand_as(centred)
+        scaled = centred / std.clamp_min(eps).unsqueeze(0)
+        return torch.where(usable, scaled, torch.zeros_like(centred))
+
     def step(
         self,
         optimizer: torch.optim.Optimizer,
@@ -1760,10 +1790,14 @@ class BackboneLoopEngine(StructuralJEPAEngine):
         reward_scorer: Callable[[Dict[str, Any], torch.Tensor], Tuple[torch.Tensor, torch.Tensor]] | None = None,
         reward_weight: float = 0.0,
         reward_temperature: float = 1.0,
+        reward_group_size: int = 1,
+        reward_advantage_norm: bool = True,
         max_grad_norm: float = 1.0,
     ) -> Dict[str, Any]:
         if reward_temperature <= 0:
             raise ValueError("reward_temperature must be positive")
+        if reward_group_size < 1:
+            raise ValueError("reward_group_size must be at least 1")
         if max_grad_norm <= 0:
             raise ValueError("max_grad_norm must be positive")
 
@@ -1797,21 +1831,38 @@ class BackboneLoopEngine(StructuralJEPAEngine):
             distribution = torch.distributions.Categorical(
                 logits=d["residue_logits"].float() / reward_temperature
             )
-            sampled_residue_ids = distribution.sample()
+            # A group samples each complex reward_group_size times, so its advantage
+            # can be taken against its own samples instead of a running baseline.
+            sampled_residue_ids = (
+                distribution.sample((reward_group_size,))
+                if reward_group_size > 1
+                else distribution.sample()
+            )
             rewards, scored_mask = reward_scorer(batch, sampled_residue_ids)
-            rewards = rewards.to(loss.device, dtype=loss.dtype)
+            rewards = rewards.to(loss.device, dtype=torch.float32)
             scored_mask = scored_mask.to(loss.device, dtype=torch.bool)
-            if rewards.shape != scored_mask.shape or rewards.ndim != 1:
-                raise ValueError("reward_scorer must return matching one-dimensional rewards and masks")
+            if (
+                rewards.shape != scored_mask.shape
+                or rewards.shape != sampled_residue_ids.shape[:-1]
+            ):
+                raise ValueError(
+                    "reward_scorer must return rewards and masks shaped like the "
+                    "sampled residue ids without their length axis"
+                )
 
             if scored_mask.any():
                 scored_count = int(scored_mask.sum().item())
-                reward_mean = float(rewards[scored_mask].float().mean().item())
-                advantages = rewards - float(self.reward_baseline)
+                reward_mean = float(rewards[scored_mask].mean().item())
                 token_counts = token_mask.sum(dim=1).clamp_min(1)
                 log_probs = (
                     distribution.log_prob(sampled_residue_ids) * token_mask
-                ).sum(dim=1) / token_counts
+                ).sum(dim=-1) / token_counts
+                if reward_group_size > 1:
+                    advantages = self._group_relative_advantages(
+                        rewards, scored_mask, normalize=reward_advantage_norm
+                    )
+                else:
+                    advantages = rewards - float(self.reward_baseline)
                 policy_loss = -(advantages[scored_mask].detach() * log_probs[scored_mask]).mean()
                 loss = loss + reward_weight * policy_loss
                 self.reward_baseline += 0.1 * (reward_mean - self.reward_baseline)
